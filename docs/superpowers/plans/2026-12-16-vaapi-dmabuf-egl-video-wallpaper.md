@@ -917,7 +917,7 @@ Create `src/renderer.c`:
 
 typedef EGLImageKHR (*CreateImageKHRProc)(EGLDisplay display, EGLContext ctx,
     EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
-typedef EGLboolean (*DestroyImageKHRProc)(EGLDisplay display, EGLImageKHR image);
+typedef EGLBoolean (*DestroyImageKHRProc)(EGLDisplay display, EGLImageKHR image);
 typedef void (*ImageTargetTextureProc)(GLenum target, void *image);
 
 struct Renderer {
