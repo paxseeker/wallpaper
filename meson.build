@@ -7,7 +7,8 @@ sources = files('src/main.c',
   'src/output.c',
   'src/video.c',
   'src/renderer.c',
-  'src/cover.c')
+  'src/cover.c',
+  'src/wallpaper.c')
 
 wayland_scanner = find_program('wayland-scanner')
 
