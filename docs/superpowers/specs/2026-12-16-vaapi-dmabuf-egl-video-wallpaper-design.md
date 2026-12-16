@@ -81,12 +81,12 @@ struct VideoFrame {
 Public API:
 
 ```c
-int video_open(struct Video *video, const char *path);
+struct Video *video_open(const char *path);
 int video_next_frame(struct Video *video, struct VideoFrame *frame);
 int video_rewind(struct Video *video);
 void video_frame_release(struct VideoFrame *frame);
 void video_close(struct Video *video);
-int video_aspect(const struct Video *video, double *aspect);
+double video_aspect(const struct Video *video);
 ```
 
 Behavior:
@@ -128,12 +128,12 @@ EGL initialization:
 Public API:
 
 ```c
-int renderer_init(struct Renderer *r, struct wl_display *display,
-    struct wl_surface *surface, int width, int height);
-int renderer_resize(struct Renderer *r, int width, int height);
-int renderer_draw(struct Renderer *r, const struct VideoFrame *frame);
-int renderer_present(struct Renderer *r);
-void renderer_destroy(struct Renderer *r);
+struct Renderer *renderer_create(struct wl_display *display,
+    struct wl_surface *surface, int width, int height, double video_aspect);
+int renderer_resize(struct Renderer *renderer, int width, int height);
+int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame);
+int renderer_present(struct Renderer *renderer);
+void renderer_destroy(struct Renderer *renderer);
 ```
 
 Frame flow per draw:
@@ -211,10 +211,13 @@ Usage: `wallpaper <video> [output-name]`.
 ## Meson dependencies
 
 Add dependencies for `libavformat`, `libavcodec`, `libavutil`, `egl`,
-`glesv2`, and `libdrm` (for `drm_fourcc.h`). Add new source files to the
-existing executable target. Keep `wayland-client` and generated protocol
-sources. No new Wayland protocol XML is required because EGL Wayland platform
-handles output buffer presentation.
+`glesv2`, `wayland-egl`, and `libdrm` (for `drm_fourcc.h`). Add new source
+files to the existing executable target. Keep `wayland-client` and generated
+protocol sources. No new Wayland protocol XML is required because EGL Wayland
+platform handles output buffer presentation.
+
+Update `shell.nix` build inputs with `ffmpeg`, `libdrm`, and `libGL` so the
+FFmpeg, EGL/GLES, and DRM development headers are available.
 
 ## Error Handling and Resource Cleanup
 
