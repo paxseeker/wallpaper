@@ -39,6 +39,48 @@ int output_add(struct OutputVertor *output_vertor, struct wl_output *output) {
   out->height = 0;
   
   wl_list_insert(&output_vertor->output_list, &out->link);
+  output_vertor->count++;
 
   return 0;
+}
+
+int output_remove(struct OutputVertor *output_vertor, struct wl_output *output) {
+  if (output_vertor == NULL) {
+    fprintf(stderr, "output_vertor is NULL\n");
+    return -1;
+  }
+
+  if (output == NULL) {
+    fprintf(stderr, "output is NULL\n");
+    return -1;
+  }
+
+  struct Output *out, *tmp;
+  wl_list_for_each_safe(out, tmp, &output_vertor->output_list, link) {
+    if (out->output == output) {
+      wl_list_remove(&out->link);
+      free(out->name);
+      free(out);
+      output_vertor->count--;
+      return 0;
+    }
+  }
+
+  fprintf(stderr, "output not found\n");
+  return -1;
+}
+
+void output_vertor_destory(struct OutputVertor *output_vertor) {
+  if (output_vertor == NULL) {
+    return;
+  }
+
+  struct Output *out, *tmp;
+  wl_list_for_each_safe(out, tmp, &output_vertor->output_list, link) {
+    wl_list_remove(&out->link);
+    free(out->name);
+    free(out);
+  }
+
+  output_vertor->count = 0;
 }

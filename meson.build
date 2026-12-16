@@ -3,7 +3,8 @@ project('wallpaper', 'c')
 fs = import('fs')
 
 sources = files('src/main.c',
-  'src/wayland.c')
+  'src/wayland.c',
+  'src/output.c')
 
 wayland_scanner = find_program('wayland-scanner')
 

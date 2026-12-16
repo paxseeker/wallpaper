@@ -1,7 +1,8 @@
 #ifndef _OUTPUT_H
 #define _OUTPUT_H
 
-#include "wayland.h"
+#include <stdint.h>
+#include <wayland-client.h>
 #include <wayland-util.h>
 
 struct Output {
@@ -9,6 +10,7 @@ struct Output {
   char *name;
   int width;
   int height;
+  uint32_t global_name;
   struct wl_output *output;
 };
 
