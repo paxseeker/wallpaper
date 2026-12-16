@@ -48,3 +48,10 @@ executable(
   include_directories: include_directories('./include'),
   dependencies: [dep_wayland],
 )
+
+cover_test = executable(
+  'test_cover',
+  ['tests/test_cover.c', 'src/cover.c'],
+  include_directories: include_directories('./include'),
+)
+test('cover', cover_test)

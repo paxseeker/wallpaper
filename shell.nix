@@ -9,5 +9,8 @@ pkgs.mkShell{
     wayland
     wayland-scanner
     wayland-protocols
+    ffmpeg
+    libdrm
+    libGL
   ];
 }
