@@ -158,7 +158,7 @@ struct Renderer *renderer_create(struct wl_display *display,
       "uniform vec2 u_uv_offset;\n"
       "void main() {\n"
       "  vec2 uv = a_pos * 0.5 + 0.5;\n"
-      "  v_uv = uv * u_uv_scale + u_uv_offset;\n"
+      "  v_uv = vec2(1.0 - uv.x, 1.0 - uv.y) * u_uv_scale + u_uv_offset;\n"
       "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
       "}\n";
   static const char *fragment_shader =
