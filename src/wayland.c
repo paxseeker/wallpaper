@@ -99,9 +99,6 @@ static void registry_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         wl->layer_shell = wl_registry_bind(registry, name,
             &zwlr_layer_shell_v1_interface, version);
-    } else if (strcmp(interface, wl_shm_interface.name) == 0) {
-        wl->shm = wl_registry_bind(registry, name,
-            &wl_shm_interface, version);
     } else if (strcmp(interface, wp_viewporter_interface.name) == 0) {
         wl->viewporter = wl_registry_bind(registry, name,
             &wp_viewporter_interface, version);
@@ -208,10 +205,6 @@ int wayland_init(struct Wayland *wl) {
             "wayland: missing required global zwlr_layer_shell_v1\n");
         return -1;
     }
-    if (!wl->shm) {
-        fprintf(stderr, "wayland: missing required global wl_shm\n");
-        return -1;
-    }
     if (!wl->viewporter) {
         fprintf(stderr, "wayland: missing required global wp_viewporter\n");
         return -1;
@@ -243,7 +236,6 @@ void wayland_destroy(struct Wayland *wl) {
     }
 
     if (wl->viewporter) wp_viewporter_destroy(wl->viewporter);
-    if (wl->shm) wl_shm_destroy(wl->shm);
     if (wl->layer_shell) zwlr_layer_shell_v1_destroy(wl->layer_shell);
     if (wl->compositor) wl_compositor_destroy(wl->compositor);
     if (wl->registry) wl_registry_destroy(wl->registry);
