@@ -4,7 +4,8 @@ fs = import('fs')
 
 sources = files('src/main.c',
   'src/wayland.c',
-  'src/output.c')
+  'src/output.c',
+  'src/video.c')
 
 wayland_scanner = find_program('wayland-scanner')
 
@@ -40,13 +41,21 @@ foreach xml : protocol_xmls
 endforeach
 
 dep_wayland = dependency('wayland-client')
+dep_avformat = dependency('libavformat')
+dep_avcodec = dependency('libavcodec')
+dep_avutil = dependency('libavutil')
+dep_egl = dependency('egl')
+dep_glesv2 = dependency('glesv2')
+dep_wayland_egl = dependency('wayland-egl')
+dep_libdrm = dependency('libdrm')
 
 executable(
   'wallpaper',
   sources + proto_src,
   proto_hdr,
   include_directories: include_directories('./include'),
-  dependencies: [dep_wayland],
+  dependencies: [dep_wayland, dep_avformat, dep_avcodec, dep_avutil,
+    dep_egl, dep_glesv2, dep_wayland_egl, dep_libdrm],
 )
 
 cover_test = executable(
