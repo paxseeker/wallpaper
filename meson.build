@@ -55,3 +55,11 @@ cover_test = executable(
   include_directories: include_directories('./include'),
 )
 test('cover', cover_test)
+
+output_test = executable(
+  'test_output',
+  ['tests/test_output.c', 'src/output.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_wayland],
+)
+test('output', output_test)

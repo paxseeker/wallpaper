@@ -54,9 +54,11 @@ static void output_done(void *data, struct wl_output *wl_output)
 
 static void output_scale(void *data, struct wl_output *wl_output, int32_t factor)
 {
-    (void)data;
+    struct Output *out = data;
+
+    out->scale = factor;
+
     (void)wl_output;
-    (void)factor;
 }
 
 static void output_name(void *data, struct wl_output *wl_output, const char *name)

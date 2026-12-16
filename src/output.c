@@ -37,6 +37,8 @@ int output_add(struct OutputVertor *output_vertor, struct wl_output *output) {
   out->name = NULL;
   out->width = 0;
   out->height = 0;
+  out->global_name = 0;
+  out->scale = 0;
   
   wl_list_insert(&output_vertor->output_list, &out->link);
   output_vertor->count++;

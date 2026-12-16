@@ -12,6 +12,7 @@ struct Output {
   int height;
   uint32_t global_name;
   struct wl_output *output;
+  int scale;
 };
 
 struct OutputVertor {
