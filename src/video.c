@@ -197,8 +197,12 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
   AVDRMFrameDescriptor *desc;
   AVDRMLayerDescriptor *layer;
   struct VideoFrameOwner *owner;
+  uint32_t format;
+  int plane_count;
+  int plane_index;
   int ret;
   int i;
+  int j;
 
   drm = av_frame_alloc();
   if (!drm) {
@@ -221,12 +225,24 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
     return -1;
   }
 
-  layer = &desc->layers[0];
-  if (layer->nb_planes < 1 || layer->nb_planes > VIDEO_MAX_PLANES) {
-    fprintf(stderr, "video: invalid DRM plane count %d\n", layer->nb_planes);
-    av_frame_free(&drm);
-    return -1;
+  plane_count = 0;
+  for (i = 0; i < desc->nb_layers; i++) {
+    layer = &desc->layers[i];
+    if (layer->nb_planes < 1 ||
+        plane_count + layer->nb_planes > VIDEO_MAX_PLANES) {
+      fprintf(stderr, "video: invalid DRM plane count %d\n",
+          layer->nb_planes);
+      av_frame_free(&drm);
+      return -1;
+    }
+    plane_count += layer->nb_planes;
   }
+
+  format = desc->layers[0].format;
+  if (desc->nb_layers == 2 &&
+      desc->layers[0].format == DRM_FORMAT_R8 &&
+      desc->layers[1].format == DRM_FORMAT_GR88)
+    format = DRM_FORMAT_NV12;
 
   owner = malloc(sizeof(*owner));
   if (!owner) {
@@ -238,31 +254,37 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
   owner->drm = drm;
 
   memset(out, 0, sizeof(*out));
-  out->format = layer->format;
+  out->format = format;
   out->width = hw->width;
   out->height = hw->height;
-  out->nb_planes = layer->nb_planes;
+  out->nb_planes = plane_count;
   out->pts = compute_pts(video, hw);
   out->owner = owner;
 
-  for (i = 0; i < layer->nb_planes; i++) {
-    AVDRMPlaneDescriptor *plane = &layer->planes[i];
-    AVDRMObjectDescriptor *object;
+  plane_index = 0;
+  for (i = 0; i < desc->nb_layers; i++) {
+    layer = &desc->layers[i];
+    for (j = 0; j < layer->nb_planes; j++) {
+      AVDRMPlaneDescriptor *plane = &layer->planes[j];
+      AVDRMObjectDescriptor *object;
 
-    if (plane->object_index < 0 || plane->object_index >= desc->nb_objects) {
-      fprintf(stderr, "video: invalid DRM object index %d\n",
-          plane->object_index);
-      free(owner);
-      av_frame_free(&drm);
-      memset(out, 0, sizeof(*out));
-      return -1;
+      if (plane->object_index < 0 ||
+          plane->object_index >= desc->nb_objects) {
+        fprintf(stderr, "video: invalid DRM object index %d\n",
+            plane->object_index);
+        free(owner);
+        av_frame_free(&drm);
+        memset(out, 0, sizeof(*out));
+        return -1;
+      }
+
+      object = &desc->objects[plane->object_index];
+      out->planes[plane_index].fd = object->fd;
+      out->planes[plane_index].offset = (uint32_t)plane->offset;
+      out->planes[plane_index].pitch = (uint32_t)plane->pitch;
+      out->planes[plane_index].modifier = object->format_modifier;
+      plane_index++;
     }
-
-    object = &desc->objects[plane->object_index];
-    out->planes[i].fd = object->fd;
-    out->planes[i].offset = (uint32_t)plane->offset;
-    out->planes[i].pitch = (uint32_t)plane->pitch;
-    out->planes[i].modifier = object->format_modifier;
   }
 
   return 0;
