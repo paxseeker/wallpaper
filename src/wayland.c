@@ -44,11 +44,7 @@ static void output_mode(void *data, struct wl_output *wl_output,
 
 static void output_done(void *data, struct wl_output *wl_output)
 {
-    struct Output *out = data;
-
-    printf("output %s: %dx%d\n", out->name ? out->name : "(unnamed)",
-        out->width, out->height);
-
+    (void)data;
     (void)wl_output;
 }
 
@@ -130,7 +126,6 @@ static void registry_global(void *data, struct wl_registry *registry,
         }
     }
 
-    printf("%s, version:%d\n", interface, version);
 }
 
 static void registry_global_remove(void *data, struct wl_registry *registry,
