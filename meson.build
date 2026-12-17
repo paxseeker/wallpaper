@@ -59,6 +59,7 @@ executable(
   include_directories: include_directories('./include'),
   dependencies: [dep_wayland, dep_avformat, dep_avcodec, dep_avutil,
     dep_egl, dep_glesv2, dep_wayland_egl, dep_libdrm],
+  install: true,
 )
 
 cover_test = executable(
