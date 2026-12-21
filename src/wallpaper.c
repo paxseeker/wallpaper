@@ -284,7 +284,7 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     goto out;
   }
   if (gpu_select(gpu_request, render_gpu, render_node, &inventory,
-          &selection) != 0) {
+          0, &selection) != 0) {
     fprintf(stderr, "wallpaper: requested GPU '%s' is unavailable\n",
         gpu_kind_name(gpu_request));
     gpu_inventory_print(&inventory);

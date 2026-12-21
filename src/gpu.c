@@ -187,7 +187,7 @@ static int choose_vaapi(struct GpuSelection *out, enum GpuKind kind,
 
 int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
     const char *render_node, const struct GpuInventory *inventory,
-    struct GpuSelection *out)
+    int cuda_interop, struct GpuSelection *out)
 {
   const struct GpuDevice *device;
   static const enum GpuKind fallback_order[] = {
@@ -211,7 +211,8 @@ int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
     if (!device)
       return -1;
     if (requested == GPU_NVIDIA)
-      return choose(out, GPU_NVIDIA, device, 1);
+      return choose(out, GPU_NVIDIA, device,
+          render_gpu == GPU_NVIDIA && cuda_interop ? 0 : 1);
     return choose_vaapi(out, requested, device, render_gpu, render_node);
   }
 
@@ -222,7 +223,7 @@ int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
   } else if (render_gpu == GPU_NVIDIA) {
     device = find_device(inventory, GPU_NVIDIA, NULL);
     if (device)
-      return choose(out, GPU_NVIDIA, device, 1);
+      return choose(out, GPU_NVIDIA, device, cuda_interop ? 0 : 1);
   }
 
   for (i = 0; i < sizeof(fallback_order) / sizeof(fallback_order[0]); i++) {
@@ -230,7 +231,8 @@ int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
     if (!device)
       continue;
     if (fallback_order[i] == GPU_NVIDIA)
-      return choose(out, GPU_NVIDIA, device, 1);
+      return choose(out, GPU_NVIDIA, device,
+          render_gpu == GPU_NVIDIA && cuda_interop ? 0 : 1);
     return choose_vaapi(out, fallback_order[i], device, render_gpu,
         render_node);
   }

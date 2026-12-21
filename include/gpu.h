@@ -44,7 +44,7 @@ enum GpuKind gpu_kind_from_device_path(const char *path);
 int gpu_inventory_scan(struct GpuInventory *inventory);
 int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
     const char *render_node, const struct GpuInventory *inventory,
-    struct GpuSelection *out);
+    int cuda_interop, struct GpuSelection *out);
 void gpu_inventory_print(const struct GpuInventory *inventory);
 
 #endif

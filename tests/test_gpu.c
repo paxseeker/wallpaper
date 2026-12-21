@@ -36,25 +36,31 @@ static void test_auto(void)
   add_device(&inv, GPU_NVIDIA, "0");
 
   assert(gpu_select(GPU_AUTO, GPU_INTEL, "/dev/dri/renderD128",
-      &inv, &sel) == 0);
+      &inv, 0, &sel) == 0);
   assert(sel.decode_gpu == GPU_INTEL);
   assert(sel.backend == DECODE_VAAPI);
   assert(strcmp(sel.device, "/dev/dri/renderD128") == 0);
   assert(sel.cpu_transfer == 0);
 
-  assert(gpu_select(GPU_AUTO, GPU_NVIDIA, "", &inv, &sel) == 0);
+  assert(gpu_select(GPU_AUTO, GPU_NVIDIA, "", &inv, 0, &sel) == 0);
   assert(sel.decode_gpu == GPU_NVIDIA);
   assert(sel.backend == DECODE_CUDA);
   assert(strcmp(sel.device, "0") == 0);
   assert(sel.cpu_transfer == 1);
 
-  assert(gpu_select(GPU_AUTO, GPU_UNKNOWN, "", &inv, &sel) == 0);
+  assert(gpu_select(GPU_AUTO, GPU_NVIDIA, "", &inv, 1, &sel) == 0);
+  assert(sel.decode_gpu == GPU_NVIDIA);
+  assert(sel.backend == DECODE_CUDA);
+  assert(strcmp(sel.device, "0") == 0);
+  assert(sel.cpu_transfer == 0);
+
+  assert(gpu_select(GPU_AUTO, GPU_UNKNOWN, "", &inv, 0, &sel) == 0);
   assert(sel.decode_gpu == GPU_INTEL);
   assert(sel.cpu_transfer == 1);
 
   {
     struct GpuInventory empty = {0};
-    assert(gpu_select(GPU_AUTO, GPU_UNKNOWN, "", &empty, &sel) == 0);
+    assert(gpu_select(GPU_AUTO, GPU_UNKNOWN, "", &empty, 0, &sel) == 0);
     assert(sel.decode_gpu == GPU_SOFTWARE);
     assert(sel.backend == DECODE_SOFTWARE);
     assert(sel.cpu_transfer == 1);
@@ -70,15 +76,15 @@ static void test_explicit(void)
   add_device(&inv, GPU_AMD, "/dev/dri/renderD129");
 
   assert(gpu_select(GPU_AMD, GPU_INTEL, "/dev/dri/renderD128",
-      &inv, &sel) == 0);
+      &inv, 0, &sel) == 0);
   assert(sel.decode_gpu == GPU_AMD);
   assert(strcmp(sel.device, "/dev/dri/renderD129") == 0);
   assert(sel.cpu_transfer == 1);
 
-  assert(gpu_select(GPU_NVIDIA, GPU_INTEL, "", &inv, &sel) == -1);
-  assert(gpu_select(GPU_INTEL, GPU_AMD, "", &inv, &sel) == 0);
+  assert(gpu_select(GPU_NVIDIA, GPU_INTEL, "", &inv, 0, &sel) == -1);
+  assert(gpu_select(GPU_INTEL, GPU_AMD, "", &inv, 0, &sel) == 0);
   assert(sel.cpu_transfer == 1);
-  assert(gpu_select(GPU_SOFTWARE, GPU_INTEL, "", &inv, &sel) == 0);
+  assert(gpu_select(GPU_SOFTWARE, GPU_INTEL, "", &inv, 0, &sel) == 0);
   assert(sel.backend == DECODE_SOFTWARE);
 }
 
@@ -89,10 +95,45 @@ static void test_render_node_mismatch(void)
 
   add_device(&inv, GPU_INTEL, "/dev/dri/renderD128");
   assert(gpu_select(GPU_INTEL, GPU_INTEL, "/dev/dri/renderD129",
-      &inv, &sel) == 0);
+      &inv, 0, &sel) == 0);
   assert(sel.cpu_transfer == 1);
   assert(gpu_select(GPU_INTEL, GPU_INTEL, "/dev/dri/renderD128",
-      &inv, &sel) == 0);
+      &inv, 0, &sel) == 0);
+  assert(sel.cpu_transfer == 0);
+}
+
+static void test_cuda_interop(void)
+{
+  struct GpuInventory inv = {0};
+  struct GpuSelection sel;
+
+  add_device(&inv, GPU_INTEL, "/dev/dri/renderD128");
+  add_device(&inv, GPU_NVIDIA, "0");
+
+  assert(gpu_select(GPU_AUTO, GPU_NVIDIA, "", &inv, 1, &sel) == 0);
+  assert(sel.decode_gpu == GPU_NVIDIA);
+  assert(sel.backend == DECODE_CUDA);
+  assert(strcmp(sel.device, "0") == 0);
+  assert(sel.cpu_transfer == 0);
+
+  assert(gpu_select(GPU_NVIDIA, GPU_NVIDIA, "", &inv, 1, &sel) == 0);
+  assert(sel.decode_gpu == GPU_NVIDIA);
+  assert(sel.backend == DECODE_CUDA);
+  assert(sel.cpu_transfer == 0);
+
+  assert(gpu_select(GPU_NVIDIA, GPU_NVIDIA, "", &inv, 0, &sel) == 0);
+  assert(sel.cpu_transfer == 1);
+
+  assert(gpu_select(GPU_NVIDIA, GPU_INTEL, "/dev/dri/renderD128",
+      &inv, 1, &sel) == 0);
+  assert(sel.decode_gpu == GPU_NVIDIA);
+  assert(sel.backend == DECODE_CUDA);
+  assert(sel.cpu_transfer == 1);
+
+  assert(gpu_select(GPU_AUTO, GPU_INTEL, "/dev/dri/renderD128",
+      &inv, 1, &sel) == 0);
+  assert(sel.decode_gpu == GPU_INTEL);
+  assert(sel.backend == DECODE_VAAPI);
   assert(sel.cpu_transfer == 0);
 }
 
@@ -102,6 +143,7 @@ int main(void)
   test_auto();
   test_explicit();
   test_render_node_mismatch();
+  test_cuda_interop();
   printf("gpu tests passed\n");
   return 0;
 }
