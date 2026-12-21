@@ -51,6 +51,8 @@ dep_egl = dependency('egl')
 dep_glesv2 = dependency('glesv2')
 dep_wayland_egl = dependency('wayland-egl')
 dep_libdrm = dependency('libdrm')
+cc = meson.get_compiler('c')
+dep_m = cc.find_library('m', required: false)
 
 executable(
   'wallpaper',
@@ -76,3 +78,11 @@ output_test = executable(
   dependencies: [dep_wayland],
 )
 test('output', output_test)
+
+yuv_test = executable(
+  'test_yuv',
+  ['tests/test_yuv.c', 'src/yuv.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_m],
+)
+test('yuv', yuv_test)

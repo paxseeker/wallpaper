@@ -5,6 +5,16 @@
 
 #define VIDEO_MAX_PLANES 4
 
+enum VideoColorSpace {
+  VIDEO_COLOR_SPACE_BT601,
+  VIDEO_COLOR_SPACE_BT709
+};
+
+enum VideoColorRange {
+  VIDEO_COLOR_RANGE_LIMITED,
+  VIDEO_COLOR_RANGE_FULL
+};
+
 struct VideoPlane {
   int fd;
   uint32_t offset;
