@@ -1,122 +1,101 @@
 #include "gpu.h"
+
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-int gpu_kind_parse(const char *value, enum GpuKind *kind)
-{
-  if (!value || !kind)
-    return -1;
-  if (strcmp(value, "auto") == 0)
-    *kind = GPU_AUTO;
-  else if (strcmp(value, "intel") == 0)
-    *kind = GPU_INTEL;
-  else if (strcmp(value, "amd") == 0)
-    *kind = GPU_AMD;
-  else if (strcmp(value, "nvidia") == 0)
-    *kind = GPU_NVIDIA;
-  else if (strcmp(value, "software") == 0)
-    *kind = GPU_SOFTWARE;
-  else
-    return -1;
-  return 0;
-}
-
 const char *gpu_kind_name(enum GpuKind kind)
 {
   switch (kind) {
-  case GPU_AUTO:
-    return "auto";
-  case GPU_INTEL:
-    return "intel";
-  case GPU_AMD:
-    return "amd";
-  case GPU_NVIDIA:
-    return "nvidia";
-  case GPU_SOFTWARE:
-    return "software";
+    case GPU_AUTO: return "auto";
+    case GPU_INTEL: return "intel";
+    case GPU_AMD: return "amd";
+    case GPU_NVIDIA: return "nvidia";
+    case GPU_SOFTWARE: return "software";
+    default: return "unknown";
   }
-  return "unknown";
 }
 
-enum GpuKind gpu_kind_from_vendor(unsigned vendor_id)
+const char *decode_backend_name(enum DecodeBackend backend)
 {
-  if (vendor_id == 0x8086)
-    return GPU_INTEL;
-  if (vendor_id == 0x1002 || vendor_id == 0x1022)
-    return GPU_AMD;
-  if (vendor_id == 0x10de)
-    return GPU_NVIDIA;
-  return GPU_SOFTWARE;
+  switch (backend) {
+    case DECODE_VAAPI: return "vaapi";
+    case DECODE_CUDA: return "cuda";
+    case DECODE_SOFTWARE: return "software";
+    default: return "unknown";
+  }
 }
 
-static int read_vendor_id(const char *path, unsigned *vendor_id)
+int gpu_kind_parse(const char *value, enum GpuKind *out)
 {
-  const char *name;
-  char sysfs_path[256];
-  FILE *file;
-  unsigned value;
+  if (!value || !out)
+    return -1;
 
-  if (!path || !vendor_id)
+  if (strcmp(value, "auto") == 0)
+    *out = GPU_AUTO;
+  else if (strcmp(value, "intel") == 0)
+    *out = GPU_INTEL;
+  else if (strcmp(value, "amd") == 0)
+    *out = GPU_AMD;
+  else if (strcmp(value, "nvidia") == 0)
+    *out = GPU_NVIDIA;
+  else if (strcmp(value, "software") == 0)
+    *out = GPU_SOFTWARE;
+  else
     return -1;
-  name = strrchr(path, '/');
-  name = name ? name + 1 : path;
-  snprintf(sysfs_path, sizeof(sysfs_path),
-      "/sys/class/drm/%s/device/vendor", name);
-  file = fopen(sysfs_path, "r");
-  if (!file)
-    return -1;
-  if (fscanf(file, "%x", &value) != 1) {
-    fclose(file);
-    return -1;
-  }
-  fclose(file);
-  *vendor_id = value;
+
   return 0;
+}
+
+static enum GpuKind kind_from_vendor(unsigned int vendor)
+{
+  switch (vendor) {
+    case 0x8086: return GPU_INTEL;
+    case 0x1002: return GPU_AMD;
+    case 0x10de: return GPU_NVIDIA;
+    default: return GPU_UNKNOWN;
+  }
 }
 
 enum GpuKind gpu_kind_from_device_path(const char *path)
 {
-  unsigned vendor_id;
-
-  if (read_vendor_id(path, &vendor_id) != 0)
-    return GPU_SOFTWARE;
-  return gpu_kind_from_vendor(vendor_id);
-}
-
-static void read_driver_name(const char *render_node, char *driver,
-    size_t driver_size)
-{
-  const char *name;
-  char sysfs_path[256];
-  char target[256];
-  ssize_t length;
+  char name[64];
+  char sysfs[160];
+  FILE *file;
+  unsigned int vendor = 0;
   const char *base;
 
-  driver[0] = '\0';
-  if (!render_node || driver_size == 0)
-    return;
-  name = strrchr(render_node, '/');
-  name = name ? name + 1 : render_node;
-  snprintf(sysfs_path, sizeof(sysfs_path),
-      "/sys/class/drm/%s/device/driver", name);
-  length = readlink(sysfs_path, target, sizeof(target) - 1);
-  if (length <= 0)
-    return;
-  target[length] = '\0';
-  base = strrchr(target, '/');
-  base = base ? base + 1 : target;
-  snprintf(driver, driver_size, "%s", base);
+  if (!path)
+    return GPU_UNKNOWN;
+
+  base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  if (strlen(base) >= sizeof(name))
+    return GPU_UNKNOWN;
+  snprintf(name, sizeof(name), "%s", base);
+  snprintf(sysfs, sizeof(sysfs), "/sys/class/drm/%s/device/vendor", name);
+
+  file = fopen(sysfs, "r");
+  if (!file)
+    return GPU_UNKNOWN;
+  if (fscanf(file, "%x", &vendor) != 1)
+    vendor = 0;
+  fclose(file);
+
+  return kind_from_vendor(vendor);
 }
 
-static int compare_device(const void *left, const void *right)
+static void inventory_add(struct GpuInventory *inventory, enum GpuKind kind,
+    const char *device)
 {
-  const struct GpuDevice *a = left;
-  const struct GpuDevice *b = right;
-
-  return strcmp(a->render_node, b->render_node);
+  if (!inventory || inventory->count >= GPU_MAX_DEVICES)
+    return;
+  inventory->devices[inventory->count].kind = kind;
+  snprintf(inventory->devices[inventory->count].device,
+      sizeof(inventory->devices[inventory->count].device), "%s", device);
+  inventory->count++;
 }
 
 int gpu_inventory_scan(struct GpuInventory *inventory)
@@ -127,170 +106,151 @@ int gpu_inventory_scan(struct GpuInventory *inventory)
   if (!inventory)
     return -1;
   memset(inventory, 0, sizeof(*inventory));
-  dir = opendir("/dev/dri");
-  if (!dir)
-    return 0;
-  while ((entry = readdir(dir)) != NULL) {
-    char node[64];
-    enum GpuKind kind;
 
-    if (strncmp(entry->d_name, "renderD", 7) != 0)
-      continue;
-    if (inventory->count >= 8)
-      break;
-    if (strlen(entry->d_name) > 54)
-      continue;
-    snprintf(node, sizeof(node), "/dev/dri/%.54s", entry->d_name);
-    kind = gpu_kind_from_device_path(node);
-    if (kind != GPU_INTEL && kind != GPU_AMD && kind != GPU_NVIDIA)
-      continue;
-    inventory->devices[inventory->count].kind = kind;
-    snprintf(inventory->devices[inventory->count].render_node,
-        sizeof(inventory->devices[inventory->count].render_node), "%s", node);
-    read_driver_name(node,
-        inventory->devices[inventory->count].driver,
-        sizeof(inventory->devices[inventory->count].driver));
-    inventory->count++;
+  dir = opendir("/sys/class/drm");
+  if (dir) {
+    while ((entry = readdir(dir)) != NULL) {
+      char devpath[64];
+      enum GpuKind kind;
+
+      if (strncmp(entry->d_name, "renderD", 7) != 0)
+        continue;
+      if (strlen(entry->d_name) > 54)
+        continue;
+      snprintf(devpath, sizeof(devpath), "/dev/dri/%.54s", entry->d_name);
+      if (access(devpath, F_OK) != 0)
+        continue;
+
+      kind = gpu_kind_from_device_path(devpath);
+      if (kind == GPU_INTEL || kind == GPU_AMD)
+        inventory_add(inventory, kind, devpath);
+    }
+    closedir(dir);
   }
-  closedir(dir);
-  qsort(inventory->devices, inventory->count, sizeof(inventory->devices[0]),
-      compare_device);
+
+  if (access("/dev/nvidiactl", F_OK) == 0 &&
+      access("/dev/nvidia0", F_OK) == 0)
+    inventory_add(inventory, GPU_NVIDIA, "0");
+
   return 0;
+}
+
+static const struct GpuDevice *find_device(const struct GpuInventory *inventory,
+    enum GpuKind kind, const char *preferred)
+{
+  const struct GpuDevice *first = NULL;
+  int i;
+
+  for (i = 0; i < inventory->count; i++) {
+    const struct GpuDevice *dev = &inventory->devices[i];
+
+    if (dev->kind != kind)
+      continue;
+    if (preferred && preferred[0] && strcmp(dev->device, preferred) == 0)
+      return dev;
+    if (!first)
+      first = dev;
+  }
+  return first;
+}
+
+static int choose(struct GpuSelection *out, enum GpuKind decode_gpu,
+    const struct GpuDevice *device, int cpu_transfer)
+{
+  memset(out, 0, sizeof(*out));
+  out->decode_gpu = decode_gpu;
+  if (decode_gpu == GPU_NVIDIA)
+    out->backend = DECODE_CUDA;
+  else if (decode_gpu == GPU_SOFTWARE)
+    out->backend = DECODE_SOFTWARE;
+  else
+    out->backend = DECODE_VAAPI;
+  if (device)
+    snprintf(out->device, sizeof(out->device), "%s", device->device);
+  out->cpu_transfer = cpu_transfer;
+  return 0;
+}
+
+static int choose_vaapi(struct GpuSelection *out, enum GpuKind kind,
+    const struct GpuDevice *device, enum GpuKind render_gpu,
+    const char *render_node)
+{
+  int cpu_transfer = 1;
+
+  if (render_gpu == kind &&
+      (!render_node || !render_node[0] ||
+       strcmp(render_node, device->device) == 0))
+    cpu_transfer = 0;
+
+  return choose(out, kind, device, cpu_transfer);
+}
+
+int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
+    const char *render_node, const struct GpuInventory *inventory,
+    struct GpuSelection *out)
+{
+  const struct GpuDevice *device;
+  static const enum GpuKind fallback_order[] = {
+    GPU_INTEL, GPU_AMD, GPU_NVIDIA
+  };
+  size_t i;
+
+  if (!inventory || !out)
+    return -1;
+
+  if (requested == GPU_SOFTWARE)
+    return choose(out, GPU_SOFTWARE, NULL, 1);
+
+  if (requested != GPU_AUTO) {
+    if (requested != GPU_INTEL && requested != GPU_AMD &&
+        requested != GPU_NVIDIA)
+      return -1;
+
+    device = find_device(inventory, requested,
+        render_gpu == requested ? render_node : NULL);
+    if (!device)
+      return -1;
+    if (requested == GPU_NVIDIA)
+      return choose(out, GPU_NVIDIA, device, 1);
+    return choose_vaapi(out, requested, device, render_gpu, render_node);
+  }
+
+  if (render_gpu == GPU_INTEL || render_gpu == GPU_AMD) {
+    device = find_device(inventory, render_gpu, render_node);
+    if (device)
+      return choose_vaapi(out, render_gpu, device, render_gpu, render_node);
+  } else if (render_gpu == GPU_NVIDIA) {
+    device = find_device(inventory, GPU_NVIDIA, NULL);
+    if (device)
+      return choose(out, GPU_NVIDIA, device, 1);
+  }
+
+  for (i = 0; i < sizeof(fallback_order) / sizeof(fallback_order[0]); i++) {
+    device = find_device(inventory, fallback_order[i], NULL);
+    if (!device)
+      continue;
+    if (fallback_order[i] == GPU_NVIDIA)
+      return choose(out, GPU_NVIDIA, device, 1);
+    return choose_vaapi(out, fallback_order[i], device, render_gpu,
+        render_node);
+  }
+
+  return choose(out, GPU_SOFTWARE, NULL, 1);
 }
 
 void gpu_inventory_print(const struct GpuInventory *inventory)
 {
-  size_t index;
+  int i;
 
-  fprintf(stderr, "gpu: available devices:");
-  if (!inventory || inventory->count == 0) {
-    fprintf(stderr, " (none)\n");
+  if (!inventory)
+    return;
+  if (inventory->count == 0) {
+    fprintf(stderr, "  no hardware decode devices found\n");
     return;
   }
-  fprintf(stderr, "\n");
-  for (index = 0; index < inventory->count; index++) {
-    const struct GpuDevice *device = &inventory->devices[index];
-
-    fprintf(stderr, "  %s (%s, %s, %s)\n",
-        device->render_node, gpu_kind_name(device->kind),
-        device->driver[0] ? device->driver : "unknown",
-        "hardware decode");
+  for (i = 0; i < inventory->count; i++) {
+    fprintf(stderr, "  available: %s (%s)\n",
+        gpu_kind_name(inventory->devices[i].kind),
+        inventory->devices[i].device);
   }
-}
-
-static const struct GpuDevice *find_device(const struct GpuInventory *inventory,
-    enum GpuKind kind)
-{
-  size_t index;
-
-  for (index = 0; index < inventory->count; index++) {
-    if (inventory->devices[index].kind == kind)
-      return &inventory->devices[index];
-  }
-  return NULL;
-}
-
-static void choose_vaapi(struct GpuSelection *selection,
-    enum GpuKind requested,
-    const struct GpuDevice *device,
-    enum GpuKind render_gpu,
-    const char *render_node)
-{
-  const char *node = device->render_node;
-
-  selection->decode_gpu = requested;
-  selection->backend = VIDEO_BACKEND_VAAPI;
-  snprintf(selection->device, sizeof(selection->device), "%s", node);
-  selection->cpu_transfer = render_gpu != requested;
-  if (render_node && render_node[0] &&
-      strcmp(render_node, node) != 0)
-    selection->cpu_transfer = 1;
-}
-
-static void choose_device(struct GpuSelection *selection,
-    const struct GpuDevice *device,
-    enum GpuKind render_gpu,
-    const char *render_node)
-{
-  if (device->kind == GPU_NVIDIA) {
-    selection->decode_gpu = GPU_NVIDIA;
-    selection->backend = VIDEO_BACKEND_CUDA;
-    snprintf(selection->device, sizeof(selection->device), "%s",
-        device->render_node);
-    selection->cpu_transfer = 1;
-    return;
-  }
-  choose_vaapi(selection, device->kind, device, render_gpu, render_node);
-}
-
-static void choose_software(struct GpuSelection *selection)
-{
-  selection->decode_gpu = GPU_SOFTWARE;
-  selection->backend = VIDEO_BACKEND_SOFTWARE;
-  selection->device[0] = '\0';
-  selection->cpu_transfer = 1;
-}
-
-int gpu_select(const struct GpuInventory *inventory,
-    enum GpuKind requested,
-    enum GpuKind render_gpu,
-    const char *render_node,
-    struct GpuSelection *selection)
-{
-  const struct GpuDevice *device = NULL;
-
-  if (!inventory || !selection)
-    return -1;
-  memset(selection, 0, sizeof(*selection));
-
-  if (requested == GPU_SOFTWARE) {
-    choose_software(selection);
-    return 0;
-  }
-
-  if (requested != GPU_AUTO) {
-    device = find_device(inventory, requested);
-    if (!device) {
-      fprintf(stderr, "gpu: requested decode GPU '%s' is not available\n",
-          gpu_kind_name(requested));
-      gpu_inventory_print(inventory);
-      return -1;
-    }
-    choose_device(selection, device, render_gpu, render_node);
-    return 0;
-  }
-
-  if (render_gpu == GPU_INTEL || render_gpu == GPU_AMD ||
-      render_gpu == GPU_NVIDIA) {
-    device = find_device(inventory, render_gpu);
-    if (device) {
-      choose_device(selection, device, render_gpu, render_node);
-      return 0;
-    }
-  }
-
-  if (render_gpu != GPU_INTEL) {
-    device = find_device(inventory, GPU_INTEL);
-    if (device) {
-      choose_device(selection, device, render_gpu, render_node);
-      return 0;
-    }
-  }
-  if (render_gpu != GPU_AMD) {
-    device = find_device(inventory, GPU_AMD);
-    if (device) {
-      choose_device(selection, device, render_gpu, render_node);
-      return 0;
-    }
-  }
-  if (render_gpu != GPU_NVIDIA) {
-    device = find_device(inventory, GPU_NVIDIA);
-    if (device) {
-      choose_device(selection, device, render_gpu, render_node);
-      return 0;
-    }
-  }
-
-  choose_software(selection);
-  return 0;
 }

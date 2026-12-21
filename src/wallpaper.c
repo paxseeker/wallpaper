@@ -1,4 +1,5 @@
 #include "wallpaper.h"
+#include "gpu.h"
 #include "renderer.h"
 #include "video.h"
 
@@ -194,10 +195,13 @@ static int wallpaper_advance(struct Wallpaper *wp)
 }
 
 int wallpaper_run(struct Wayland *wl, struct Output *output,
-    const char *video_path)
+    const char *video_path, enum GpuKind gpu_request)
 {
   struct Wallpaper wp;
-  double aspect;
+  struct GpuInventory inventory;
+  struct GpuSelection selection;
+  enum GpuKind render_gpu = GPU_UNKNOWN;
+  char render_node[64] = "";
   int rc = -1;
   int first_status;
 
@@ -218,13 +222,6 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     fprintf(stderr, "wallpaper: failed to install signal handlers\n");
     return -1;
   }
-
-  wp.video = video_open(video_path);
-  if (!wp.video) {
-    fprintf(stderr, "wallpaper: failed to open video '%s'\n", video_path);
-    goto out;
-  }
-  aspect = video_aspect(wp.video);
 
   wp.surface = wl_compositor_create_surface(wl->compositor);
   if (!wp.surface) {
@@ -271,9 +268,44 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
   }
 
   wp.renderer = renderer_create(wl->display, wp.surface,
-      wp.pixel_width, wp.pixel_height, aspect);
+      wp.pixel_width, wp.pixel_height, 1.0);
   if (!wp.renderer) {
     fprintf(stderr, "wallpaper: failed to create EGL renderer\n");
+    goto out;
+  }
+
+  if (renderer_gpu_info(wp.renderer, &render_gpu, render_node,
+          sizeof(render_node)) != 0) {
+    fprintf(stderr, "wallpaper: failed to query render GPU\n");
+    goto out;
+  }
+  if (gpu_inventory_scan(&inventory) != 0) {
+    fprintf(stderr, "wallpaper: failed to scan GPU devices\n");
+    goto out;
+  }
+  if (gpu_select(gpu_request, render_gpu, render_node, &inventory,
+          &selection) != 0) {
+    fprintf(stderr, "wallpaper: requested GPU '%s' is unavailable\n",
+        gpu_kind_name(gpu_request));
+    gpu_inventory_print(&inventory);
+    goto out;
+  }
+
+  fprintf(stderr,
+      "wallpaper: gpu request=%s decode=%s backend=%s device=%s "
+      "render=%s transfer=%s\n",
+      gpu_kind_name(gpu_request), gpu_kind_name(selection.decode_gpu),
+      decode_backend_name(selection.backend), selection.device,
+      gpu_kind_name(render_gpu),
+      selection.cpu_transfer ? "cpu" : "dmabuf");
+
+  wp.video = video_open(video_path, &selection);
+  if (!wp.video) {
+    fprintf(stderr, "wallpaper: failed to open video '%s'\n", video_path);
+    goto out;
+  }
+  if (renderer_set_aspect(wp.renderer, video_aspect(wp.video)) != 0) {
+    fprintf(stderr, "wallpaper: failed to set video aspect\n");
     goto out;
   }
 

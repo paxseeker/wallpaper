@@ -1,47 +1,50 @@
-#ifndef GPU_H
-#define GPU_H
+#ifndef _GPU_H
+#define _GPU_H
 
-#include "video.h"
 #include <stddef.h>
+
+#define GPU_MAX_DEVICES 16
 
 enum GpuKind {
   GPU_AUTO,
   GPU_INTEL,
   GPU_AMD,
   GPU_NVIDIA,
-  GPU_SOFTWARE
+  GPU_SOFTWARE,
+  GPU_UNKNOWN
+};
+
+enum DecodeBackend {
+  DECODE_VAAPI,
+  DECODE_CUDA,
+  DECODE_SOFTWARE
 };
 
 struct GpuDevice {
   enum GpuKind kind;
-  char render_node[64];
-  char driver[32];
+  char device[64];
 };
 
 struct GpuInventory {
-  struct GpuDevice devices[8];
-  size_t count;
+  struct GpuDevice devices[GPU_MAX_DEVICES];
+  int count;
 };
 
 struct GpuSelection {
   enum GpuKind decode_gpu;
-  enum VideoBackend backend;
+  enum DecodeBackend backend;
   char device[64];
   int cpu_transfer;
 };
 
-int gpu_kind_parse(const char *value, enum GpuKind *kind);
 const char *gpu_kind_name(enum GpuKind kind);
-enum GpuKind gpu_kind_from_vendor(unsigned vendor_id);
+const char *decode_backend_name(enum DecodeBackend backend);
+int gpu_kind_parse(const char *value, enum GpuKind *out);
 enum GpuKind gpu_kind_from_device_path(const char *path);
-
 int gpu_inventory_scan(struct GpuInventory *inventory);
+int gpu_select(enum GpuKind requested, enum GpuKind render_gpu,
+    const char *render_node, const struct GpuInventory *inventory,
+    struct GpuSelection *out);
 void gpu_inventory_print(const struct GpuInventory *inventory);
-
-int gpu_select(const struct GpuInventory *inventory,
-    enum GpuKind requested,
-    enum GpuKind render_gpu,
-    const char *render_node,
-    struct GpuSelection *selection);
 
 #endif

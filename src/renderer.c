@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "cover.h"
+#include "yuv.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -7,15 +8,36 @@
 #include <GLES2/gl2ext.h>
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-egl.h>
 
+#ifndef EGL_DEVICE_EXT
+#define EGL_DEVICE_EXT 0x322C
+#endif
+#ifndef EGL_NO_DEVICE_EXT
+#define EGL_NO_DEVICE_EXT ((EGLDeviceEXT)0)
+#endif
+#ifndef EGL_DRM_DEVICE_FILE_EXT
+#define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#endif
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
+#endif
+#ifndef GL_UNPACK_ROW_LENGTH_EXT
+#define GL_UNPACK_ROW_LENGTH_EXT 0x0CF2
+#endif
+
 typedef EGLImageKHR (*CreateImageKHRProc)(EGLDisplay display, EGLContext ctx,
     EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
 typedef EGLBoolean (*DestroyImageKHRProc)(EGLDisplay display, EGLImageKHR image);
 typedef void (*ImageTargetTextureProc)(GLenum target, void *image);
+typedef EGLBoolean (*QueryDisplayAttribProc)(EGLDisplay display,
+    EGLint attribute, EGLAttrib *value);
+typedef const char *(*QueryDeviceStringProc)(EGLDeviceEXT device,
+    EGLint name);
 
 struct Renderer {
   struct wl_display *wl_display;
@@ -25,23 +47,45 @@ struct Renderer {
   EGLSurface window_surface;
   EGLConfig config;
 
-  GLuint program;
+  GLuint dma_program;
+  GLuint cpu_program;
+  GLint u_dma_tex;
+  GLint u_dma_uv_scale;
+  GLint u_dma_uv_offset;
+  GLint u_cpu_y;
+  GLint u_cpu_uv;
+  GLint u_cpu_matrix;
+  GLint u_cpu_offset;
+  GLint u_cpu_uv_scale;
+  GLint u_cpu_uv_offset;
   GLuint vbo;
-  GLint u_tex;
-  GLint u_uv_scale;
-  GLint u_uv_offset;
 
   CreateImageKHRProc create_image;
   DestroyImageKHRProc destroy_image;
   ImageTargetTextureProc image_target;
 
+  int has_dma_import;
+  int has_gl_external;
   int has_import_modifiers;
+  int has_unpack_subimage;
   int width;
   int height;
   double video_aspect;
 
+  enum GpuKind gpu_kind;
+  char render_node[64];
+
   GLuint current_texture;
   EGLImageKHR current_image;
+
+  GLuint y_texture;
+  GLuint uv_texture;
+  int y_width;
+  int y_height;
+  int uv_width;
+  int uv_height;
+  uint8_t *staging;
+  size_t staging_size;
 };
 
 static int has_extension(const char *extensions, const char *name)
@@ -148,6 +192,71 @@ static void renderer_clear_current(struct Renderer *renderer)
   renderer->current_image = EGL_NO_IMAGE_KHR;
 }
 
+static void renderer_detect_gpu(struct Renderer *renderer)
+{
+  const char *egl_extensions = eglQueryString(renderer->display,
+      EGL_EXTENSIONS);
+  const char *gl_vendor = (const char *)glGetString(GL_VENDOR);
+  const char *gl_renderer = (const char *)glGetString(GL_RENDERER);
+  enum GpuKind kind = GPU_UNKNOWN;
+
+  renderer->gpu_kind = GPU_UNKNOWN;
+  renderer->render_node[0] = '\0';
+
+  if (egl_extensions &&
+      has_extension(egl_extensions, "EGL_EXT_device_query")) {
+    QueryDisplayAttribProc query_display =
+        (QueryDisplayAttribProc)eglGetProcAddress(
+            "eglQueryDisplayAttribEXT");
+    QueryDeviceStringProc query_device =
+        (QueryDeviceStringProc)eglGetProcAddress(
+            "eglQueryDeviceStringEXT");
+
+    if (query_display && query_device) {
+      EGLAttrib attrib = 0;
+      EGLDeviceEXT device = EGL_NO_DEVICE_EXT;
+
+      if (query_display(renderer->display, EGL_DEVICE_EXT, &attrib)) {
+        device = (EGLDeviceEXT)(uintptr_t)attrib;
+        if (device != EGL_NO_DEVICE_EXT) {
+          if (has_extension(egl_extensions,
+                  "EGL_EXT_device_drm_render_node")) {
+            const char *node = query_device(device,
+                EGL_DRM_RENDER_NODE_FILE_EXT);
+            if (node && node[0]) {
+              snprintf(renderer->render_node,
+                  sizeof(renderer->render_node), "%s", node);
+              kind = gpu_kind_from_device_path(renderer->render_node);
+            }
+          }
+          if (kind == GPU_UNKNOWN) {
+            const char *node = query_device(device,
+                EGL_DRM_DEVICE_FILE_EXT);
+            if (node && node[0])
+              kind = gpu_kind_from_device_path(node);
+          }
+        }
+      }
+    }
+  }
+
+  if (kind == GPU_UNKNOWN) {
+    if ((gl_vendor && strstr(gl_vendor, "NVIDIA")) ||
+        (gl_renderer && strstr(gl_renderer, "NVIDIA")))
+      kind = GPU_NVIDIA;
+    else if ((gl_vendor && strstr(gl_vendor, "Intel")) ||
+        (gl_renderer && strstr(gl_renderer, "Intel")))
+      kind = GPU_INTEL;
+    else if ((gl_vendor && (strstr(gl_vendor, "AMD") ||
+            strstr(gl_vendor, "ATI"))) ||
+        (gl_renderer && (strstr(gl_renderer, "AMD") ||
+            strstr(gl_renderer, "Radeon"))))
+      kind = GPU_AMD;
+  }
+
+  renderer->gpu_kind = kind;
+}
+
 struct Renderer *renderer_create(struct wl_display *display,
     struct wl_surface *surface, int width, int height, double video_aspect)
 {
@@ -161,13 +270,26 @@ struct Renderer *renderer_create(struct wl_display *display,
       "  v_uv = vec2(uv.x, 1.0 - uv.y) * u_uv_scale + u_uv_offset;\n"
       "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
       "}\n";
-  static const char *fragment_shader =
+  static const char *dma_fragment_shader =
       "#extension GL_OES_EGL_image_external : require\n"
       "precision mediump float;\n"
       "varying vec2 v_uv;\n"
       "uniform samplerExternalOES u_tex;\n"
       "void main() {\n"
       "  gl_FragColor = texture2D(u_tex, v_uv);\n"
+      "}\n";
+  static const char *cpu_fragment_shader =
+      "precision mediump float;\n"
+      "varying vec2 v_uv;\n"
+      "uniform sampler2D u_y_tex;\n"
+      "uniform sampler2D u_uv_tex;\n"
+      "uniform mat3 u_yuv_matrix;\n"
+      "uniform vec3 u_yuv_offset;\n"
+      "void main() {\n"
+      "  float y = texture2D(u_y_tex, v_uv).r;\n"
+      "  vec2 uv = texture2D(u_uv_tex, v_uv).ra;\n"
+      "  vec3 rgb = u_yuv_matrix * vec3(y, uv.x, uv.y) + u_yuv_offset;\n"
+      "  gl_FragColor = vec4(rgb, 1.0);\n"
       "}\n";
   static const GLfloat vertices[] = {
     -1.0f, -1.0f,
@@ -200,6 +322,7 @@ struct Renderer *renderer_create(struct wl_display *display,
   renderer->context = EGL_NO_CONTEXT;
   renderer->window_surface = EGL_NO_SURFACE;
   renderer->current_image = EGL_NO_IMAGE_KHR;
+  renderer->gpu_kind = GPU_UNKNOWN;
   renderer->width = width;
   renderer->height = height;
   renderer->video_aspect = video_aspect > 0.0 ? video_aspect : 1.0;
@@ -227,11 +350,8 @@ struct Renderer *renderer_create(struct wl_display *display,
   if (!egl_extensions)
     egl_extensions = "";
 
-  if (!has_extension(egl_extensions, "EGL_EXT_image_dma_buf_import")) {
-    fprintf(stderr,
-        "renderer: EGL_EXT_image_dma_buf_import is required\n");
-    goto fail;
-  }
+  renderer->has_dma_import = has_extension(egl_extensions,
+      "EGL_EXT_image_dma_buf_import");
   renderer->has_import_modifiers = has_extension(egl_extensions,
       "EGL_EXT_image_dma_buf_import_modifiers");
 
@@ -241,13 +361,9 @@ struct Renderer *renderer_create(struct wl_display *display,
       eglGetProcAddress("eglDestroyImageKHR");
   renderer->image_target = (ImageTargetTextureProc)
       eglGetProcAddress("glEGLImageTargetTexture2DOES");
-
   if (!renderer->create_image || !renderer->destroy_image ||
-      !renderer->image_target) {
-    fprintf(stderr,
-        "renderer: failed to resolve EGL/GLES DMA-BUF import functions\n");
-    goto fail;
-  }
+      !renderer->image_target)
+    renderer->has_dma_import = 0;
 
   if (!eglBindAPI(EGL_OPENGL_ES_API)) {
     fprintf(stderr, "renderer: eglBindAPI failed: 0x%x\n", eglGetError());
@@ -309,23 +425,53 @@ struct Renderer *renderer_create(struct wl_display *display,
   if (!gl_extensions)
     gl_extensions = "";
 
-  if (!has_extension(gl_extensions, "GL_OES_EGL_image") ||
-      !has_extension(gl_extensions, "GL_OES_EGL_image_external")) {
+  renderer->has_gl_external = has_extension(gl_extensions,
+      "GL_OES_EGL_image") &&
+      has_extension(gl_extensions, "GL_OES_EGL_image_external");
+  renderer->has_unpack_subimage = has_extension(gl_extensions,
+      "GL_EXT_unpack_subimage");
+  renderer_detect_gpu(renderer);
+
+  if (renderer->has_dma_import && renderer->has_gl_external) {
+    renderer->dma_program = create_program(vertex_shader,
+        dma_fragment_shader);
+    if (!renderer->dma_program)
+      goto fail;
+    renderer->u_dma_tex = glGetUniformLocation(renderer->dma_program,
+        "u_tex");
+    renderer->u_dma_uv_scale = glGetUniformLocation(renderer->dma_program,
+        "u_uv_scale");
+    renderer->u_dma_uv_offset = glGetUniformLocation(renderer->dma_program,
+        "u_uv_offset");
+    if (renderer->u_dma_tex < 0 || renderer->u_dma_uv_scale < 0 ||
+        renderer->u_dma_uv_offset < 0) {
+      fprintf(stderr, "renderer: failed to find DMA-BUF shader uniforms\n");
+      goto fail;
+    }
+  } else {
     fprintf(stderr,
-        "renderer: GL_OES_EGL_image and GL_OES_EGL_image_external are required\n");
-    goto fail;
+        "renderer: DMA-BUF import unavailable; using CPU frame path\n");
   }
 
-  renderer->program = create_program(vertex_shader, fragment_shader);
-  if (!renderer->program)
+  renderer->cpu_program = create_program(vertex_shader, cpu_fragment_shader);
+  if (!renderer->cpu_program)
     goto fail;
-
-  renderer->u_tex = glGetUniformLocation(renderer->program, "u_tex");
-  renderer->u_uv_scale = glGetUniformLocation(renderer->program, "u_uv_scale");
-  renderer->u_uv_offset = glGetUniformLocation(renderer->program, "u_uv_offset");
-  if (renderer->u_tex < 0 || renderer->u_uv_scale < 0 ||
-      renderer->u_uv_offset < 0) {
-    fprintf(stderr, "renderer: failed to find shader uniforms\n");
+  renderer->u_cpu_y = glGetUniformLocation(renderer->cpu_program,
+      "u_y_tex");
+  renderer->u_cpu_uv = glGetUniformLocation(renderer->cpu_program,
+      "u_uv_tex");
+  renderer->u_cpu_matrix = glGetUniformLocation(renderer->cpu_program,
+      "u_yuv_matrix");
+  renderer->u_cpu_offset = glGetUniformLocation(renderer->cpu_program,
+      "u_yuv_offset");
+  renderer->u_cpu_uv_scale = glGetUniformLocation(renderer->cpu_program,
+      "u_uv_scale");
+  renderer->u_cpu_uv_offset = glGetUniformLocation(renderer->cpu_program,
+      "u_uv_offset");
+  if (renderer->u_cpu_y < 0 || renderer->u_cpu_uv < 0 ||
+      renderer->u_cpu_matrix < 0 || renderer->u_cpu_offset < 0 ||
+      renderer->u_cpu_uv_scale < 0 || renderer->u_cpu_uv_offset < 0) {
+    fprintf(stderr, "renderer: failed to find CPU shader uniforms\n");
     goto fail;
   }
 
@@ -361,7 +507,7 @@ int renderer_resize(struct Renderer *renderer, int width, int height)
   return 0;
 }
 
-int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
+static int draw_dmabuf(struct Renderer *renderer, const struct VideoFrame *frame)
 {
   EGLint attrs[64];
   int n = 0;
@@ -392,13 +538,23 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
     fprintf(stderr, "renderer: invalid draw arguments\n");
     return -1;
   }
-
-  if (frame->format != DRM_FORMAT_NV12 || frame->nb_planes != 2 ||
+  if (!renderer->has_dma_import || !renderer->has_gl_external ||
+      !renderer->create_image || !renderer->destroy_image ||
+      !renderer->image_target || !renderer->dma_program) {
+    fprintf(stderr,
+        "renderer: DMA-BUF rendering is not supported by this EGL/GLES "
+        "context\n");
+    return -1;
+  }
+  if (frame->kind != VIDEO_FRAME_DMABUF ||
+      frame->u.dmabuf.format != DRM_FORMAT_NV12 ||
+      frame->u.dmabuf.nb_planes != 2 ||
       frame->width <= 0 || frame->height <= 0) {
     fprintf(stderr,
         "renderer: unsupported frame format=0x%08x planes=%d size=%dx%d "
         "(expected NV12 with 2 planes)\n",
-        frame->format, frame->nb_planes, frame->width, frame->height);
+        frame->u.dmabuf.format, frame->u.dmabuf.nb_planes,
+        frame->width, frame->height);
     return -1;
   }
 
@@ -409,10 +565,10 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
   attrs[n++] = EGL_HEIGHT;
   attrs[n++] = frame->height;
   attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
-  attrs[n++] = (EGLint)frame->format;
+  attrs[n++] = (EGLint)frame->u.dmabuf.format;
 
   for (i = 0; i < 2; i++) {
-    const struct VideoPlane *plane = &frame->planes[i];
+    const struct VideoPlane *plane = &frame->u.dmabuf.planes[i];
 
     if (plane->fd < 0) {
       fprintf(stderr, "renderer: invalid DMA-BUF fd for plane %d\n", i);
@@ -447,8 +603,8 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
     fprintf(stderr,
         "renderer: eglCreateImageKHR failed: 0x%x format=0x%08x "
         "modifier=0x%llx\n",
-        eglGetError(), frame->format,
-        (unsigned long long)frame->planes[0].modifier);
+        eglGetError(), frame->u.dmabuf.format,
+        (unsigned long long)frame->u.dmabuf.planes[0].modifier);
     return -1;
   }
 
@@ -485,10 +641,12 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
 
-  glUseProgram(renderer->program);
-  glUniform2f(renderer->u_uv_scale, transform.scale_x, transform.scale_y);
-  glUniform2f(renderer->u_uv_offset, transform.offset_x, transform.offset_y);
-  glUniform1i(renderer->u_tex, 0);
+  glUseProgram(renderer->dma_program);
+  glUniform2f(renderer->u_dma_uv_scale, transform.scale_x,
+      transform.scale_y);
+  glUniform2f(renderer->u_dma_uv_offset, transform.offset_x,
+      transform.offset_y);
+  glUniform1i(renderer->u_dma_tex, 0);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_EXTERNAL_OES, renderer->current_texture);
@@ -510,6 +668,201 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
   }
 
   return 0;
+}
+
+static int ensure_cpu_textures(struct Renderer *renderer, int width, int height)
+{
+  int uv_width = width / 2;
+  int uv_height = height / 2;
+
+  if (!renderer->y_texture || !renderer->uv_texture) {
+    if (renderer->y_texture) {
+      glDeleteTextures(1, &renderer->y_texture);
+      renderer->y_texture = 0;
+    }
+    if (renderer->uv_texture) {
+      glDeleteTextures(1, &renderer->uv_texture);
+      renderer->uv_texture = 0;
+    }
+    glGenTextures(1, &renderer->y_texture);
+    glGenTextures(1, &renderer->uv_texture);
+    if (!renderer->y_texture || !renderer->uv_texture) {
+      if (renderer->y_texture)
+        glDeleteTextures(1, &renderer->y_texture);
+      if (renderer->uv_texture)
+        glDeleteTextures(1, &renderer->uv_texture);
+      renderer->y_texture = 0;
+      renderer->uv_texture = 0;
+      fprintf(stderr, "renderer: failed to create CPU textures\n");
+      return -1;
+    }
+    glBindTexture(GL_TEXTURE_2D, renderer->y_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, renderer->uv_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+
+  if (renderer->y_width != width || renderer->y_height != height) {
+    glBindTexture(GL_TEXTURE_2D, renderer->y_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width, height, 0,
+        GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+    renderer->y_width = width;
+    renderer->y_height = height;
+  }
+  if (renderer->uv_width != uv_width || renderer->uv_height != uv_height) {
+    glBindTexture(GL_TEXTURE_2D, renderer->uv_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, uv_width, uv_height,
+        0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, NULL);
+    renderer->uv_width = uv_width;
+    renderer->uv_height = uv_height;
+  }
+  return 0;
+}
+
+static int ensure_staging(struct Renderer *renderer, size_t size)
+{
+  uint8_t *staging;
+
+  if (renderer->staging_size >= size)
+    return 0;
+  staging = realloc(renderer->staging, size);
+  if (!staging) {
+    fprintf(stderr, "renderer: out of memory for staging buffer\n");
+    return -1;
+  }
+  renderer->staging = staging;
+  renderer->staging_size = size;
+  return 0;
+}
+
+static int upload_cpu_plane(struct Renderer *renderer, GLuint texture,
+    int width, int height, GLenum format, const uint8_t *data, int linesize,
+    int row_bytes)
+{
+  int row_length = linesize / row_bytes;
+
+  if (row_length < width) {
+    fprintf(stderr, "renderer: invalid CPU plane stride %d for width %d\n",
+        linesize, width);
+    return -1;
+  }
+
+  glBindTexture(GL_TEXTURE_2D, texture);
+  if (row_length == width) {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format,
+        GL_UNSIGNED_BYTE, data);
+    return 0;
+  }
+
+  if (renderer->has_unpack_subimage) {
+    glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, row_length);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format,
+        GL_UNSIGNED_BYTE, data);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+    return 0;
+  }
+
+  if (ensure_staging(renderer, (size_t)width * height * row_bytes) != 0)
+    return -1;
+  for (int y = 0; y < height; y++) {
+    memcpy(renderer->staging + (size_t)y * width * row_bytes,
+        data + (size_t)y * linesize, (size_t)width * row_bytes);
+  }
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format,
+      GL_UNSIGNED_BYTE, renderer->staging);
+  return 0;
+}
+
+static int draw_cpu(struct Renderer *renderer, const struct VideoFrame *frame)
+{
+  struct CoverTransform transform;
+  float matrix[9];
+  float offset[3];
+  double surface_aspect;
+  GLenum gl_error;
+
+  if (!renderer || !frame || frame->kind != VIDEO_FRAME_CPU_NV12 ||
+      frame->width <= 0 || frame->height <= 0 ||
+      !frame->u.cpu.data[0] || !frame->u.cpu.data[1] ||
+      frame->u.cpu.linesize[0] <= 0 || frame->u.cpu.linesize[1] <= 0) {
+    fprintf(stderr, "renderer: invalid CPU NV12 frame\n");
+    return -1;
+  }
+
+  if (ensure_cpu_textures(renderer, frame->width, frame->height) != 0)
+    return -1;
+
+  renderer_clear_current(renderer);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (upload_cpu_plane(renderer, renderer->y_texture,
+          frame->width, frame->height, GL_LUMINANCE,
+          frame->u.cpu.data[0], frame->u.cpu.linesize[0], 1) != 0)
+    return -1;
+  if (upload_cpu_plane(renderer, renderer->uv_texture,
+          frame->width / 2, frame->height / 2, GL_LUMINANCE_ALPHA,
+          frame->u.cpu.data[1], frame->u.cpu.linesize[1], 2) != 0)
+    return -1;
+
+  surface_aspect = (double)renderer->width / (double)renderer->height;
+  cover_compute(renderer->video_aspect, surface_aspect, &transform);
+  yuv_compute_matrix(frame->colorspace, frame->color_range, matrix, offset);
+
+  glViewport(0, 0, renderer->width, renderer->height);
+  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+
+  glUseProgram(renderer->cpu_program);
+  glUniform2f(renderer->u_cpu_uv_scale, transform.scale_x, transform.scale_y);
+  glUniform2f(renderer->u_cpu_uv_offset, transform.offset_x, transform.offset_y);
+  glUniform1i(renderer->u_cpu_y, 0);
+  glUniform1i(renderer->u_cpu_uv, 1);
+  glUniformMatrix3fv(renderer->u_cpu_matrix, 1, GL_TRUE, matrix);
+  glUniform3fv(renderer->u_cpu_offset, 1, offset);
+
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, renderer->y_texture);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, renderer->uv_texture);
+
+  glBindBuffer(GL_ARRAY_BUFFER, renderer->vbo);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisableVertexAttribArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glUseProgram(0);
+
+  gl_error = glGetError();
+  if (gl_error != GL_NO_ERROR) {
+    fprintf(stderr, "renderer: GL CPU draw failed: 0x%x\n", gl_error);
+    return -1;
+  }
+
+  return 0;
+}
+
+int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
+{
+  if (!renderer || !frame) {
+    fprintf(stderr, "renderer: invalid draw arguments\n");
+    return -1;
+  }
+  if (frame->kind == VIDEO_FRAME_DMABUF)
+    return draw_dmabuf(renderer, frame);
+  if (frame->kind == VIDEO_FRAME_CPU_NV12)
+    return draw_cpu(renderer, frame);
+  fprintf(stderr, "renderer: unsupported frame kind %d\n", frame->kind);
+  return -1;
 }
 
 int renderer_present(struct Renderer *renderer)
@@ -536,6 +889,29 @@ int renderer_present(struct Renderer *renderer)
   return 0;
 }
 
+int renderer_gpu_info(struct Renderer *renderer, enum GpuKind *kind,
+    char *render_node, size_t render_node_size)
+{
+  if (!renderer || !kind) {
+    fprintf(stderr, "renderer: invalid GPU info arguments\n");
+    return -1;
+  }
+  *kind = renderer->gpu_kind;
+  if (render_node && render_node_size > 0)
+    snprintf(render_node, render_node_size, "%s", renderer->render_node);
+  return 0;
+}
+
+int renderer_set_aspect(struct Renderer *renderer, double video_aspect)
+{
+  if (!renderer || video_aspect <= 0.0) {
+    fprintf(stderr, "renderer: invalid aspect\n");
+    return -1;
+  }
+  renderer->video_aspect = video_aspect;
+  return 0;
+}
+
 void renderer_destroy(struct Renderer *renderer)
 {
   if (!renderer)
@@ -544,12 +920,19 @@ void renderer_destroy(struct Renderer *renderer)
   if (renderer->display != EGL_NO_DISPLAY && renderer->context != EGL_NO_CONTEXT
       && renderer->window_surface != EGL_NO_SURFACE) {
     renderer_clear_current(renderer);
+    if (renderer->y_texture)
+      glDeleteTextures(1, &renderer->y_texture);
+    if (renderer->uv_texture)
+      glDeleteTextures(1, &renderer->uv_texture);
   }
 
+  free(renderer->staging);
   if (renderer->vbo)
     glDeleteBuffers(1, &renderer->vbo);
-  if (renderer->program)
-    glDeleteProgram(renderer->program);
+  if (renderer->dma_program)
+    glDeleteProgram(renderer->dma_program);
+  if (renderer->cpu_program)
+    glDeleteProgram(renderer->cpu_program);
 
   if (renderer->display != EGL_NO_DISPLAY) {
     eglMakeCurrent(renderer->display, EGL_NO_SURFACE, EGL_NO_SURFACE,

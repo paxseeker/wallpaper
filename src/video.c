@@ -1,4 +1,5 @@
 #include "video.h"
+#include "gpu.h"
 
 #include <drm_fourcc.h>
 #include <libavcodec/avcodec.h>
@@ -6,13 +7,15 @@
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct VideoFrameOwner {
   AVFrame *hw;
-  AVFrame *drm;
+  AVFrame *frame;
 };
 
 struct Video {
@@ -20,6 +23,9 @@ struct Video {
   AVCodecContext *codec;
   AVBufferRef *hw_device_ctx;
   AVPacket *pkt;
+  enum DecodeBackend backend;
+  int cpu_transfer;
+  struct SwsContext *sws;
 
   int stream_index;
   double time_base;
@@ -39,34 +45,59 @@ struct Video {
 static void log_av(const char *operation, int error)
 {
   char buf[AV_ERROR_MAX_STRING_SIZE];
+
   av_strerror(error, buf, sizeof(buf));
   fprintf(stderr, "video: %s failed: %s\n", operation, buf);
 }
 
-static enum AVPixelFormat select_vaapi_format(AVCodecContext *ctx,
+static enum AVPixelFormat select_hw_format(AVCodecContext *ctx,
     const enum AVPixelFormat *formats)
 {
+  struct Video *video = ctx->opaque;
+  enum AVPixelFormat wanted = video->backend == DECODE_VAAPI
+      ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_CUDA;
   const enum AVPixelFormat *p;
 
   for (p = formats; *p != AV_PIX_FMT_NONE; p++) {
-    if (*p == AV_PIX_FMT_VAAPI)
+    if (*p == wanted)
       return *p;
   }
 
-  fprintf(stderr, "video: decoder does not offer VAAPI pixel format\n");
-  (void)ctx;
+  fprintf(stderr, "video: decoder does not offer %s pixel format\n",
+      av_get_pix_fmt_name(wanted));
   return formats[0];
 }
 
-struct Video *video_open(const char *path)
+static enum VideoColorSpace frame_colorspace(const AVFrame *frame, int height)
+{
+  switch (frame->colorspace) {
+    case AVCOL_SPC_BT709:
+      return VIDEO_COLOR_SPACE_BT709;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+      return VIDEO_COLOR_SPACE_BT601;
+    default:
+      return height >= 720 ? VIDEO_COLOR_SPACE_BT709
+                           : VIDEO_COLOR_SPACE_BT601;
+  }
+}
+
+static enum VideoColorRange frame_color_range(const AVFrame *frame)
+{
+  return frame->color_range == AVCOL_RANGE_JPEG
+      ? VIDEO_COLOR_RANGE_FULL : VIDEO_COLOR_RANGE_LIMITED;
+}
+
+struct Video *video_open(const char *path,
+    const struct GpuSelection *selection)
 {
   struct Video *video;
   const AVCodec *decoder = NULL;
   AVStream *stream;
   int ret;
 
-  if (!path) {
-    fprintf(stderr, "video: path is NULL\n");
+  if (!path || !selection) {
+    fprintf(stderr, "video: invalid arguments\n");
     return NULL;
   }
 
@@ -75,6 +106,8 @@ struct Video *video_open(const char *path)
     fprintf(stderr, "video: out of memory\n");
     return NULL;
   }
+  video->backend = selection->backend;
+  video->cpu_transfer = selection->cpu_transfer;
 
   ret = avformat_open_input(&video->fmt, path, NULL, NULL);
   if (ret < 0) {
@@ -105,11 +138,24 @@ struct Video *video_open(const char *path)
       ? stream->start_time : 0;
   video->start_time = video->start_ts * video->time_base;
 
-  ret = av_hwdevice_ctx_create(&video->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
-      NULL, NULL, 0);
-  if (ret < 0) {
-    log_av("av_hwdevice_ctx_create", ret);
-    goto fail;
+  if (video->backend == DECODE_VAAPI) {
+    const char *device = selection->device[0] ? selection->device : NULL;
+
+    ret = av_hwdevice_ctx_create(&video->hw_device_ctx,
+        AV_HWDEVICE_TYPE_VAAPI, device, NULL, 0);
+    if (ret < 0) {
+      log_av("av_hwdevice_ctx_create(VAAPI)", ret);
+      goto fail;
+    }
+  } else if (video->backend == DECODE_CUDA) {
+    const char *device = selection->device[0] ? selection->device : NULL;
+
+    ret = av_hwdevice_ctx_create(&video->hw_device_ctx,
+        AV_HWDEVICE_TYPE_CUDA, device, NULL, 0);
+    if (ret < 0) {
+      log_av("av_hwdevice_ctx_create(CUDA)", ret);
+      goto fail;
+    }
   }
 
   video->codec = avcodec_alloc_context3(decoder);
@@ -124,12 +170,15 @@ struct Video *video_open(const char *path)
     goto fail;
   }
 
-  video->codec->hw_device_ctx = av_buffer_ref(video->hw_device_ctx);
-  if (!video->codec->hw_device_ctx) {
-    fprintf(stderr, "video: failed to reference hw device context\n");
-    goto fail;
+  video->codec->opaque = video;
+  if (video->hw_device_ctx) {
+    video->codec->hw_device_ctx = av_buffer_ref(video->hw_device_ctx);
+    if (!video->codec->hw_device_ctx) {
+      fprintf(stderr, "video: failed to reference hw device context\n");
+      goto fail;
+    }
+    video->codec->get_format = select_hw_format;
   }
-  video->codec->get_format = select_vaapi_format;
   video->codec->pkt_timebase = stream->time_base;
 
   ret = avcodec_open2(video->codec, decoder, NULL);
@@ -147,6 +196,7 @@ struct Video *video_open(const char *path)
   video->default_duration = 1.0 / 30.0;
   if (video->codec->framerate.num > 0 && video->codec->framerate.den > 0) {
     double fps = av_q2d(video->codec->framerate);
+
     if (fps > 0.0)
       video->default_duration = 1.0 / fps;
   }
@@ -191,7 +241,8 @@ static double compute_pts(struct Video *video, const AVFrame *frame)
   return pts;
 }
 
-static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
+static int map_dmabuf_frame(struct Video *video, AVFrame *hw,
+    struct VideoFrame *out)
 {
   AVFrame *drm;
   AVDRMFrameDescriptor *desc;
@@ -244,6 +295,14 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
       desc->layers[1].format == DRM_FORMAT_GR88)
     format = DRM_FORMAT_NV12;
 
+  if (format != DRM_FORMAT_NV12 || plane_count != 2) {
+    fprintf(stderr,
+        "video: unsupported DRM format=0x%08x planes=%d (expected NV12)\n",
+        format, plane_count);
+    av_frame_free(&drm);
+    return -1;
+  }
+
   owner = malloc(sizeof(*owner));
   if (!owner) {
     fprintf(stderr, "video: out of memory\n");
@@ -251,14 +310,17 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
     return -1;
   }
   owner->hw = hw;
-  owner->drm = drm;
+  owner->frame = drm;
 
   memset(out, 0, sizeof(*out));
-  out->format = format;
+  out->kind = VIDEO_FRAME_DMABUF;
   out->width = hw->width;
   out->height = hw->height;
-  out->nb_planes = plane_count;
   out->pts = compute_pts(video, hw);
+  out->colorspace = frame_colorspace(hw, hw->height);
+  out->color_range = frame_color_range(hw);
+  out->u.dmabuf.format = format;
+  out->u.dmabuf.nb_planes = plane_count;
   out->owner = owner;
 
   plane_index = 0;
@@ -279,10 +341,10 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
       }
 
       object = &desc->objects[plane->object_index];
-      out->planes[plane_index].fd = object->fd;
-      out->planes[plane_index].offset = (uint32_t)plane->offset;
-      out->planes[plane_index].pitch = (uint32_t)plane->pitch;
-      out->planes[plane_index].modifier = object->format_modifier;
+      out->u.dmabuf.planes[plane_index].fd = object->fd;
+      out->u.dmabuf.planes[plane_index].offset = (uint32_t)plane->offset;
+      out->u.dmabuf.planes[plane_index].pitch = (uint32_t)plane->pitch;
+      out->u.dmabuf.planes[plane_index].modifier = object->format_modifier;
       plane_index++;
     }
   }
@@ -290,9 +352,110 @@ static int map_frame(struct Video *video, AVFrame *hw, struct VideoFrame *out)
   return 0;
 }
 
+static int map_cpu_frame(struct Video *video, AVFrame *decoded,
+    struct VideoFrame *out)
+{
+  AVFrame *cpu = NULL;
+  struct VideoFrameOwner *owner;
+  int ret;
+
+  if (video->backend == DECODE_VAAPI || video->backend == DECODE_CUDA) {
+    if (decoded->format != (video->backend == DECODE_VAAPI
+            ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_CUDA)) {
+      fprintf(stderr, "video: unexpected decoded pixel format %s\n",
+          av_get_pix_fmt_name(decoded->format));
+      return -1;
+    }
+
+    cpu = av_frame_alloc();
+    if (!cpu) {
+      fprintf(stderr, "video: out of memory\n");
+      return -1;
+    }
+    ret = av_hwframe_transfer_data(cpu, decoded, 0);
+    if (ret < 0) {
+      log_av("av_hwframe_transfer_data", ret);
+      av_frame_free(&cpu);
+      return -1;
+    }
+    ret = av_frame_copy_props(cpu, decoded);
+    if (ret < 0) {
+      log_av("av_frame_copy_props", ret);
+      av_frame_free(&cpu);
+      return -1;
+    }
+  } else if (decoded->format == AV_PIX_FMT_NV12) {
+    cpu = decoded;
+  } else {
+    cpu = av_frame_alloc();
+    if (!cpu) {
+      fprintf(stderr, "video: out of memory\n");
+      return -1;
+    }
+    cpu->format = AV_PIX_FMT_NV12;
+    cpu->width = decoded->width;
+    cpu->height = decoded->height;
+    ret = av_frame_get_buffer(cpu, 32);
+    if (ret < 0) {
+      log_av("av_frame_get_buffer", ret);
+      av_frame_free(&cpu);
+      return -1;
+    }
+    video->sws = sws_getCachedContext(video->sws,
+        decoded->width, decoded->height, decoded->format,
+        decoded->width, decoded->height, AV_PIX_FMT_NV12,
+        SWS_BILINEAR, NULL, NULL, NULL);
+    if (!video->sws) {
+      fprintf(stderr, "video: sws_getCachedContext failed\n");
+      av_frame_free(&cpu);
+      return -1;
+    }
+    sws_scale(video->sws, (const uint8_t * const *)decoded->data,
+        decoded->linesize, 0, decoded->height, cpu->data, cpu->linesize);
+    ret = av_frame_copy_props(cpu, decoded);
+    if (ret < 0) {
+      log_av("av_frame_copy_props", ret);
+      av_frame_free(&cpu);
+      return -1;
+    }
+  }
+
+  if (cpu->format != AV_PIX_FMT_NV12 || !cpu->data[0] || !cpu->data[1]) {
+    fprintf(stderr, "video: CPU transfer did not produce NV12 (got %s)\n",
+        av_get_pix_fmt_name(cpu->format));
+    if (cpu != decoded)
+      av_frame_free(&cpu);
+    return -1;
+  }
+
+  owner = malloc(sizeof(*owner));
+  if (!owner) {
+    fprintf(stderr, "video: out of memory\n");
+    if (cpu != decoded)
+      av_frame_free(&cpu);
+    return -1;
+  }
+  owner->hw = cpu != decoded ? decoded : NULL;
+  owner->frame = cpu;
+
+  memset(out, 0, sizeof(*out));
+  out->kind = VIDEO_FRAME_CPU_NV12;
+  out->width = decoded->width;
+  out->height = decoded->height;
+  out->pts = compute_pts(video, decoded);
+  out->colorspace = frame_colorspace(decoded, decoded->height);
+  out->color_range = frame_color_range(decoded);
+  out->u.cpu.data[0] = cpu->data[0];
+  out->u.cpu.data[1] = cpu->data[1];
+  out->u.cpu.linesize[0] = cpu->linesize[0];
+  out->u.cpu.linesize[1] = cpu->linesize[1];
+  out->owner = owner;
+  return 0;
+}
+
 int video_next_frame(struct Video *video, struct VideoFrame *frame)
 {
-  AVFrame *hw;
+  AVFrame *decoded;
   int ret;
 
   if (!video || !frame) {
@@ -300,31 +463,37 @@ int video_next_frame(struct Video *video, struct VideoFrame *frame)
     return -1;
   }
 
-  hw = av_frame_alloc();
-  if (!hw) {
+  decoded = av_frame_alloc();
+  if (!decoded) {
     fprintf(stderr, "video: out of memory\n");
     return -1;
   }
 
   for (;;) {
-    ret = avcodec_receive_frame(video->codec, hw);
+    ret = avcodec_receive_frame(video->codec, decoded);
     if (ret == 0) {
-      int map_ret = map_frame(video, hw, frame);
+      int map_ret;
+
+      if (video->backend == DECODE_VAAPI && !video->cpu_transfer)
+        map_ret = map_dmabuf_frame(video, decoded, frame);
+      else
+        map_ret = map_cpu_frame(video, decoded, frame);
+
       if (map_ret != 0) {
-        av_frame_free(&hw);
+        av_frame_free(&decoded);
         return -1;
       }
       return 0;
     }
 
     if (ret == AVERROR_EOF) {
-      av_frame_free(&hw);
+      av_frame_free(&decoded);
       return 1;
     }
 
     if (ret != AVERROR(EAGAIN)) {
       log_av("avcodec_receive_frame", ret);
-      av_frame_free(&hw);
+      av_frame_free(&decoded);
       return -1;
     }
 
@@ -337,17 +506,17 @@ int video_next_frame(struct Video *video, struct VideoFrame *frame)
       }
       if (ret == AVERROR(EAGAIN)) {
         fprintf(stderr, "video: decoder stalled sending packet\n");
-        av_frame_free(&hw);
+        av_frame_free(&decoded);
         return -1;
       }
       log_av("avcodec_send_packet", ret);
-      av_frame_free(&hw);
+      av_frame_free(&decoded);
       return -1;
     }
 
     if (video->demux_eof) {
       if (video->drain_sent) {
-        av_frame_free(&hw);
+        av_frame_free(&decoded);
         return 1;
       }
 
@@ -358,11 +527,11 @@ int video_next_frame(struct Video *video, struct VideoFrame *frame)
       }
       if (ret == AVERROR(EAGAIN)) {
         fprintf(stderr, "video: decoder stalled during flush\n");
-        av_frame_free(&hw);
+        av_frame_free(&decoded);
         return -1;
       }
       log_av("avcodec_send_packet(NULL)", ret);
-      av_frame_free(&hw);
+      av_frame_free(&decoded);
       return -1;
     }
 
@@ -375,7 +544,7 @@ int video_next_frame(struct Video *video, struct VideoFrame *frame)
       }
       if (ret < 0) {
         log_av("av_read_frame", ret);
-        av_frame_free(&hw);
+        av_frame_free(&decoded);
         return -1;
       }
       if (video->pkt->stream_index == video->stream_index) {
@@ -424,7 +593,7 @@ void video_frame_release(struct VideoFrame *frame)
 
   owner = frame->owner;
   if (owner) {
-    av_frame_free(&owner->drm);
+    av_frame_free(&owner->frame);
     av_frame_free(&owner->hw);
     free(owner);
   }
@@ -436,6 +605,8 @@ void video_close(struct Video *video)
   if (!video)
     return;
 
+  if (video->sws)
+    sws_freeContext(video->sws);
   av_packet_free(&video->pkt);
   avcodec_free_context(&video->codec);
   av_buffer_unref(&video->hw_device_ctx);
