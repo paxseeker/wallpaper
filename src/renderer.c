@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "cover.h"
+#include "cuda_gl.h"
 #include "yuv.h"
 
 #include <EGL/egl.h>
@@ -86,6 +87,17 @@ struct Renderer {
   int uv_height;
   uint8_t *staging;
   size_t staging_size;
+
+  struct CudaGl *cuda;
+  struct CudaGlTexture *cuda_y;
+  struct CudaGlTexture *cuda_uv;
+  GLuint cuda_y_texture;
+  GLuint cuda_uv_texture;
+  int cuda_y_width;
+  int cuda_y_height;
+  int cuda_uv_width;
+  int cuda_uv_height;
+  void *cuda_context;
 };
 
 static int has_extension(const char *extensions, const char *name)
@@ -190,6 +202,29 @@ static void renderer_clear_current(struct Renderer *renderer)
     renderer->destroy_image(renderer->display, renderer->current_image);
   }
   renderer->current_image = EGL_NO_IMAGE_KHR;
+}
+
+static void destroy_cuda_textures(struct Renderer *renderer)
+{
+  if (!renderer || !renderer->cuda)
+    return;
+  if (renderer->cuda_y)
+    cuda_gl_texture_destroy(renderer->cuda, renderer->cuda_y);
+  if (renderer->cuda_uv)
+    cuda_gl_texture_destroy(renderer->cuda, renderer->cuda_uv);
+  if (renderer->cuda_y_texture)
+    glDeleteTextures(1, &renderer->cuda_y_texture);
+  if (renderer->cuda_uv_texture)
+    glDeleteTextures(1, &renderer->cuda_uv_texture);
+  renderer->cuda_y = NULL;
+  renderer->cuda_uv = NULL;
+  renderer->cuda_y_texture = 0;
+  renderer->cuda_uv_texture = 0;
+  renderer->cuda_y_width = 0;
+  renderer->cuda_y_height = 0;
+  renderer->cuda_uv_width = 0;
+  renderer->cuda_uv_height = 0;
+  renderer->cuda_context = NULL;
 }
 
 static void renderer_detect_gpu(struct Renderer *renderer)
@@ -432,6 +467,13 @@ struct Renderer *renderer_create(struct wl_display *display,
       "GL_EXT_unpack_subimage");
   renderer_detect_gpu(renderer);
 
+  if (renderer->gpu_kind == GPU_NVIDIA) {
+    renderer->cuda = cuda_gl_create();
+    if (!renderer->cuda)
+      fprintf(stderr,
+          "renderer: CUDA-GL interop unavailable; using CPU NV12 fallback\n");
+  }
+
   if (renderer->has_dma_import && renderer->has_gl_external) {
     renderer->dma_program = create_program(vertex_shader,
         dma_fragment_shader);
@@ -489,6 +531,11 @@ struct Renderer *renderer_create(struct wl_display *display,
 fail:
   renderer_destroy(renderer);
   return NULL;
+}
+
+int renderer_cuda_interop_available(struct Renderer *renderer)
+{
+  return renderer && renderer->cuda && renderer->gpu_kind == GPU_NVIDIA;
 }
 
 int renderer_resize(struct Renderer *renderer, int width, int height)
@@ -725,6 +772,76 @@ static int ensure_cpu_textures(struct Renderer *renderer, int width, int height)
   return 0;
 }
 
+static int ensure_cuda_textures(struct Renderer *renderer,
+    const struct VideoFrame *frame)
+{
+  int width = frame->width;
+  int height = frame->height;
+  int uv_width = width / 2;
+  int uv_height = height / 2;
+
+  if (!renderer->cuda || !frame->u.cuda.cuda_context) {
+    fprintf(stderr, "renderer: CUDA-GL not initialized for CUDA frame\n");
+    return -1;
+  }
+  if (renderer->cuda_y &&
+      renderer->cuda_context != frame->u.cuda.cuda_context) {
+    fprintf(stderr,
+        "renderer: CUDA context changed while CUDA textures are active\n");
+    return -1;
+  }
+  if (renderer->cuda_y &&
+      (renderer->cuda_y_width != width ||
+       renderer->cuda_y_height != height ||
+       renderer->cuda_uv_width != uv_width ||
+       renderer->cuda_uv_height != uv_height))
+    destroy_cuda_textures(renderer);
+
+  if (renderer->cuda_y)
+    return 0;
+
+  renderer->cuda_context = frame->u.cuda.cuda_context;
+  glGenTextures(1, &renderer->cuda_y_texture);
+  glGenTextures(1, &renderer->cuda_uv_texture);
+  if (!renderer->cuda_y_texture || !renderer->cuda_uv_texture) {
+    fprintf(stderr, "renderer: failed to create CUDA GL textures\n");
+    destroy_cuda_textures(renderer);
+    return -1;
+  }
+
+  glBindTexture(GL_TEXTURE_2D, renderer->cuda_y_texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width, height, 0,
+      GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+
+  glBindTexture(GL_TEXTURE_2D, renderer->cuda_uv_texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, uv_width, uv_height, 0,
+      GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, NULL);
+
+  renderer->cuda_y = cuda_gl_texture_create(renderer->cuda,
+      renderer->cuda_y_texture);
+  renderer->cuda_uv = cuda_gl_texture_create(renderer->cuda,
+      renderer->cuda_uv_texture);
+  if (!renderer->cuda_y || !renderer->cuda_uv) {
+    fprintf(stderr, "renderer: failed to register CUDA GL textures\n");
+    destroy_cuda_textures(renderer);
+    return -1;
+  }
+
+  renderer->cuda_y_width = width;
+  renderer->cuda_y_height = height;
+  renderer->cuda_uv_width = uv_width;
+  renderer->cuda_uv_height = uv_height;
+  return 0;
+}
+
 static int ensure_staging(struct Renderer *renderer, size_t size)
 {
   uint8_t *staging;
@@ -779,7 +896,8 @@ static int upload_cpu_plane(struct Renderer *renderer, GLuint texture,
   return 0;
 }
 
-static int draw_cpu(struct Renderer *renderer, const struct VideoFrame *frame)
+static int draw_yuv_textures(struct Renderer *renderer,
+    const struct VideoFrame *frame, GLuint y_texture, GLuint uv_texture)
 {
   struct CoverTransform transform;
   float matrix[9];
@@ -787,6 +905,49 @@ static int draw_cpu(struct Renderer *renderer, const struct VideoFrame *frame)
   double surface_aspect;
   GLenum gl_error;
 
+  surface_aspect = (double)renderer->width / (double)renderer->height;
+  cover_compute(renderer->video_aspect, surface_aspect, &transform);
+  yuv_compute_matrix(frame->colorspace, frame->color_range, matrix, offset);
+
+  glViewport(0, 0, renderer->width, renderer->height);
+  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+
+  glUseProgram(renderer->cpu_program);
+  glUniform2f(renderer->u_cpu_uv_scale, transform.scale_x, transform.scale_y);
+  glUniform2f(renderer->u_cpu_uv_offset, transform.offset_x, transform.offset_y);
+  glUniform1i(renderer->u_cpu_y, 0);
+  glUniform1i(renderer->u_cpu_uv, 1);
+  glUniformMatrix3fv(renderer->u_cpu_matrix, 1, GL_TRUE, matrix);
+  glUniform3fv(renderer->u_cpu_offset, 1, offset);
+
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, y_texture);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, uv_texture);
+
+  glBindBuffer(GL_ARRAY_BUFFER, renderer->vbo);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisableVertexAttribArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glUseProgram(0);
+
+  gl_error = glGetError();
+  if (gl_error != GL_NO_ERROR) {
+    fprintf(stderr, "renderer: GL YUV draw failed: 0x%x\n", gl_error);
+    return -1;
+  }
+  return 0;
+}
+
+static int draw_cpu(struct Renderer *renderer, const struct VideoFrame *frame)
+{
   if (!renderer || !frame || frame->kind != VIDEO_FRAME_CPU_NV12 ||
       frame->width <= 0 || frame->height <= 0 ||
       !frame->u.cpu.data[0] || !frame->u.cpu.data[1] ||
@@ -809,46 +970,52 @@ static int draw_cpu(struct Renderer *renderer, const struct VideoFrame *frame)
           frame->u.cpu.data[1], frame->u.cpu.linesize[1], 2) != 0)
     return -1;
 
-  surface_aspect = (double)renderer->width / (double)renderer->height;
-  cover_compute(renderer->video_aspect, surface_aspect, &transform);
-  yuv_compute_matrix(frame->colorspace, frame->color_range, matrix, offset);
+  return draw_yuv_textures(renderer, frame, renderer->y_texture,
+      renderer->uv_texture);
+}
 
-  glViewport(0, 0, renderer->width, renderer->height);
-  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
+static int draw_cuda(struct Renderer *renderer, const struct VideoFrame *frame)
+{
+  int rc;
 
-  glUseProgram(renderer->cpu_program);
-  glUniform2f(renderer->u_cpu_uv_scale, transform.scale_x, transform.scale_y);
-  glUniform2f(renderer->u_cpu_uv_offset, transform.offset_x, transform.offset_y);
-  glUniform1i(renderer->u_cpu_y, 0);
-  glUniform1i(renderer->u_cpu_uv, 1);
-  glUniformMatrix3fv(renderer->u_cpu_matrix, 1, GL_TRUE, matrix);
-  glUniform3fv(renderer->u_cpu_offset, 1, offset);
-
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, renderer->y_texture);
-  glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, renderer->uv_texture);
-
-  glBindBuffer(GL_ARRAY_BUFFER, renderer->vbo);
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  glDisableVertexAttribArray(0);
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  glUseProgram(0);
-
-  gl_error = glGetError();
-  if (gl_error != GL_NO_ERROR) {
-    fprintf(stderr, "renderer: GL CPU draw failed: 0x%x\n", gl_error);
+  if (!renderer || !frame || frame->kind != VIDEO_FRAME_CUDA ||
+      frame->width <= 0 || frame->height <= 0 ||
+      (frame->width % 2) != 0 || (frame->height % 2) != 0 ||
+      !frame->u.cuda.data[0] || !frame->u.cuda.data[1] ||
+      frame->u.cuda.linesize[0] <= 0 || frame->u.cuda.linesize[1] <= 0 ||
+      !frame->u.cuda.cuda_context) {
+    fprintf(stderr, "renderer: invalid CUDA NV12 frame\n");
+    return -1;
+  }
+  if (!renderer->cuda) {
+    fprintf(stderr, "renderer: CUDA-GL interop is unavailable\n");
+    return -1;
+  }
+  if (cuda_gl_push_context(renderer->cuda,
+          frame->u.cuda.cuda_context) != 0) {
+    fprintf(stderr, "renderer: failed to enter CUDA context\n");
     return -1;
   }
 
-  return 0;
+  rc = ensure_cuda_textures(renderer, frame);
+  if (rc == 0) {
+    rc = cuda_gl_copy_texture(renderer->cuda, renderer->cuda_y,
+        (const void *)(uintptr_t)frame->u.cuda.data[0],
+        frame->u.cuda.linesize[0], frame->width, frame->height);
+    if (rc == 0)
+      rc = cuda_gl_copy_texture(renderer->cuda, renderer->cuda_uv,
+          (const void *)(uintptr_t)frame->u.cuda.data[1],
+          frame->u.cuda.linesize[1], frame->width, frame->height / 2);
+  }
+  cuda_gl_pop_context(renderer->cuda);
+  if (rc != 0) {
+    fprintf(stderr, "renderer: CUDA-GL texture copy failed\n");
+    return -1;
+  }
+
+  renderer_clear_current(renderer);
+  return draw_yuv_textures(renderer, frame, renderer->cuda_y_texture,
+      renderer->cuda_uv_texture);
 }
 
 int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
@@ -861,6 +1028,8 @@ int renderer_draw(struct Renderer *renderer, const struct VideoFrame *frame)
     return draw_dmabuf(renderer, frame);
   if (frame->kind == VIDEO_FRAME_CPU_NV12)
     return draw_cpu(renderer, frame);
+  if (frame->kind == VIDEO_FRAME_CUDA)
+    return draw_cuda(renderer, frame);
   fprintf(stderr, "renderer: unsupported frame kind %d\n", frame->kind);
   return -1;
 }
@@ -920,6 +1089,17 @@ void renderer_destroy(struct Renderer *renderer)
   if (renderer->display != EGL_NO_DISPLAY && renderer->context != EGL_NO_CONTEXT
       && renderer->window_surface != EGL_NO_SURFACE) {
     renderer_clear_current(renderer);
+    if (renderer->cuda_y || renderer->cuda_uv) {
+      if (renderer->cuda && renderer->cuda_context &&
+          cuda_gl_push_context(renderer->cuda,
+              renderer->cuda_context) == 0) {
+        destroy_cuda_textures(renderer);
+        cuda_gl_pop_context(renderer->cuda);
+      } else {
+        fprintf(stderr,
+            "renderer: failed to enter CUDA context for texture cleanup\n");
+      }
+    }
     if (renderer->y_texture)
       glDeleteTextures(1, &renderer->y_texture);
     if (renderer->uv_texture)
@@ -948,6 +1128,11 @@ void renderer_destroy(struct Renderer *renderer)
 
   if (renderer->display != EGL_NO_DISPLAY)
     eglTerminate(renderer->display);
+
+  if (renderer->cuda) {
+    cuda_gl_destroy(renderer->cuda);
+    renderer->cuda = NULL;
+  }
 
   free(renderer);
 }

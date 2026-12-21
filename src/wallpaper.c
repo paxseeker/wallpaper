@@ -202,6 +202,8 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
   struct GpuSelection selection;
   enum GpuKind render_gpu = GPU_UNKNOWN;
   char render_node[64] = "";
+  const char *transfer;
+  int cuda_interop;
   int rc = -1;
   int first_status;
 
@@ -279,25 +281,32 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     fprintf(stderr, "wallpaper: failed to query render GPU\n");
     goto out;
   }
+  cuda_interop = renderer_cuda_interop_available(wp.renderer);
   if (gpu_inventory_scan(&inventory) != 0) {
     fprintf(stderr, "wallpaper: failed to scan GPU devices\n");
     goto out;
   }
   if (gpu_select(gpu_request, render_gpu, render_node, &inventory,
-          0, &selection) != 0) {
+          cuda_interop, &selection) != 0) {
     fprintf(stderr, "wallpaper: requested GPU '%s' is unavailable\n",
         gpu_kind_name(gpu_request));
     gpu_inventory_print(&inventory);
     goto out;
   }
 
+  if (selection.cpu_transfer)
+    transfer = "cpu";
+  else if (selection.backend == DECODE_VAAPI)
+    transfer = "dmabuf";
+  else
+    transfer = "cuda-gl";
+
   fprintf(stderr,
       "wallpaper: gpu request=%s decode=%s backend=%s device=%s "
       "render=%s transfer=%s\n",
       gpu_kind_name(gpu_request), gpu_kind_name(selection.decode_gpu),
       decode_backend_name(selection.backend), selection.device,
-      gpu_kind_name(render_gpu),
-      selection.cpu_transfer ? "cpu" : "dmabuf");
+      gpu_kind_name(render_gpu), transfer);
 
   wp.video = video_open(video_path, &selection);
   if (!wp.video) {
