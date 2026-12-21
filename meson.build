@@ -9,6 +9,7 @@ sources = files('src/main.c',
   'src/gpu.c',
   'src/yuv.c',
   'src/renderer.c',
+  'src/cuda_gl.c',
   'src/cover.c',
   'src/wallpaper.c')
 
