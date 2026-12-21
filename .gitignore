@@ -1,0 +1,17 @@
+# Build output
+build/
+builddir/
+compile_commands.json
+result
+result-*
+
+# Local caches and editor/compiler artifacts
+.cache/
+.clangd/
+.ccache/
+.direnv/
+*.o
+*.a
+*.so
+*.swp
+*~
