@@ -15,6 +15,12 @@ enum VideoColorRange {
   VIDEO_COLOR_RANGE_FULL
 };
 
+enum VideoBackend {
+  VIDEO_BACKEND_VAAPI,
+  VIDEO_BACKEND_CUDA,
+  VIDEO_BACKEND_SOFTWARE
+};
+
 struct VideoPlane {
   int fd;
   uint32_t offset;

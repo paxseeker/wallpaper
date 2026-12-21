@@ -6,6 +6,8 @@ sources = files('src/main.c',
   'src/wayland.c',
   'src/output.c',
   'src/video.c',
+  'src/gpu.c',
+  'src/yuv.c',
   'src/renderer.c',
   'src/cover.c',
   'src/wallpaper.c')
@@ -86,3 +88,10 @@ yuv_test = executable(
   dependencies: [dep_m],
 )
 test('yuv', yuv_test)
+
+gpu_test = executable(
+  'test_gpu',
+  ['tests/test_gpu.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('gpu', gpu_test)
