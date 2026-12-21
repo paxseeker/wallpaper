@@ -6,6 +6,10 @@
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
+#define CUDA_VERSION 12000
+typedef struct CUctx_st *CUcontext;
+typedef struct CUstream_st *CUstream;
+#include <libavutil/hwcontext_cuda.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
@@ -352,6 +356,66 @@ static int map_dmabuf_frame(struct Video *video, AVFrame *hw,
   return 0;
 }
 
+static int map_cuda_frame(struct Video *video, AVFrame *hw,
+    struct VideoFrame *out)
+{
+  AVHWDeviceContext *device;
+  AVCUDADeviceContext *cuda;
+  struct VideoFrameOwner *owner;
+
+  if (!video->hw_device_ctx || !video->hw_device_ctx->data) {
+    fprintf(stderr, "video: missing CUDA device context\n");
+    return -1;
+  }
+  if (hw->format != AV_PIX_FMT_CUDA) {
+    fprintf(stderr, "video: unexpected CUDA frame format %s\n",
+        av_get_pix_fmt_name(hw->format));
+    return -1;
+  }
+  if (hw->width <= 0 || hw->height <= 0 ||
+      (hw->width % 2) != 0 || (hw->height % 2) != 0 ||
+      !hw->data[0] || !hw->data[1] ||
+      hw->linesize[0] <= 0 || hw->linesize[1] <= 0) {
+    fprintf(stderr, "video: invalid CUDA NV12 frame %dx%d\n",
+        hw->width, hw->height);
+    return -1;
+  }
+
+  device = (AVHWDeviceContext *)video->hw_device_ctx->data;
+  if (device->type != AV_HWDEVICE_TYPE_CUDA || !device->hwctx) {
+    fprintf(stderr, "video: CUDA device context has unexpected type\n");
+    return -1;
+  }
+  cuda = (AVCUDADeviceContext *)device->hwctx;
+  if (!cuda->cuda_ctx) {
+    fprintf(stderr, "video: CUDA device context has no CUDA context\n");
+    return -1;
+  }
+
+  owner = malloc(sizeof(*owner));
+  if (!owner) {
+    fprintf(stderr, "video: out of memory\n");
+    return -1;
+  }
+  owner->hw = hw;
+  owner->frame = NULL;
+
+  memset(out, 0, sizeof(*out));
+  out->kind = VIDEO_FRAME_CUDA;
+  out->width = hw->width;
+  out->height = hw->height;
+  out->pts = compute_pts(video, hw);
+  out->colorspace = frame_colorspace(hw, hw->height);
+  out->color_range = frame_color_range(hw);
+  out->u.cuda.data[0] = (uintptr_t)hw->data[0];
+  out->u.cuda.data[1] = (uintptr_t)hw->data[1];
+  out->u.cuda.linesize[0] = hw->linesize[0];
+  out->u.cuda.linesize[1] = hw->linesize[1];
+  out->u.cuda.cuda_context = (void *)cuda->cuda_ctx;
+  out->owner = owner;
+  return 0;
+}
+
 static int map_cpu_frame(struct Video *video, AVFrame *decoded,
     struct VideoFrame *out)
 {
@@ -476,6 +540,8 @@ int video_next_frame(struct Video *video, struct VideoFrame *frame)
 
       if (video->backend == DECODE_VAAPI && !video->cpu_transfer)
         map_ret = map_dmabuf_frame(video, decoded, frame);
+      else if (video->backend == DECODE_CUDA && !video->cpu_transfer)
+        map_ret = map_cuda_frame(video, decoded, frame);
       else
         map_ret = map_cpu_frame(video, decoded, frame);
 

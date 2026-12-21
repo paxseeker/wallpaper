@@ -7,7 +7,8 @@
 
 enum VideoFrameKind {
   VIDEO_FRAME_DMABUF,
-  VIDEO_FRAME_CPU_NV12
+  VIDEO_FRAME_CPU_NV12,
+  VIDEO_FRAME_CUDA
 };
 
 enum VideoColorSpace {
@@ -45,6 +46,11 @@ struct VideoFrame {
       const uint8_t *data[2];
       int linesize[2];
     } cpu;
+    struct {
+      uintptr_t data[2];
+      int linesize[2];
+      void *cuda_context;
+    } cuda;
   } u;
 
   void *owner;
