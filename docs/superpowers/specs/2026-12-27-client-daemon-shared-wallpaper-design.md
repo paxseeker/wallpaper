@@ -364,7 +364,10 @@ Request payload common fields:
 
 Response payload common fields:
 
-- `i32 status` (0 success, positive/negative error code as defined in
+- `u16 protocol_version` (currently 1)
+- `u16 opcode` (echoes the request operation so SET/LIST response
+  payloads are self-describing)
+- `i32 status` (0 success, nonzero error code as defined in
   `include/ipc.h`; client treats any nonzero as failure)
 - `u32 message_string_length`, human-readable message
 - `LIST` success adds:
