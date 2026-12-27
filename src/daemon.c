@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,20 @@
 #include <time.h>
 #include <unistd.h>
 
-struct PendingSet;
+struct PendingTarget {
+  uint32_t output_id;
+  int created_view;
+};
+
+struct PendingSet {
+  uint64_t client_id;
+  char *gpu;
+  char *video_path;
+  uint32_t flags;
+  double deadline;
+  struct PendingTarget targets[IPC_MAX_OUTPUTS];
+  uint32_t target_count;
+};
 
 struct OutputView {
   struct wl_list link;
@@ -363,12 +377,677 @@ static void daemon_cleanup_lost_outputs(struct Daemon *d)
   }
 }
 
+static void daemon_response_error(struct IpcResponse *resp, int32_t status,
+    const char *fmt, ...)
+{
+  char buf[1024];
+  va_list ap;
+
+  if (!resp)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt ? fmt : "error", ap);
+  va_end(ap);
+  free(resp->message);
+  resp->status = status;
+  resp->message = strdup(buf);
+}
+
+static void daemon_free_pending(struct PendingSet *pending)
+{
+  if (!pending)
+    return;
+  free(pending->gpu);
+  free(pending->video_path);
+  free(pending);
+}
+
+static void daemon_fail_pending(struct Daemon *d, const char *message)
+{
+  struct PendingSet *pending;
+  struct IpcResponse resp;
+
+  if (!d || !d->pending)
+    return;
+  pending = d->pending;
+  memset(&resp, 0, sizeof(resp));
+  resp.opcode = IPC_OP_SET;
+  daemon_response_error(&resp, IPC_STATUS_ERROR, "%s",
+      message ? message : "set failed");
+  if (d->server)
+    server_respond(d->server, pending->client_id, &resp);
+  ipc_response_free(&resp);
+  daemon_free_pending(pending);
+  d->pending = NULL;
+}
+
+static int daemon_resolve_targets(struct Daemon *d,
+    const struct IpcRequest *req, uint32_t *ids, uint32_t *count_out,
+    struct IpcResponse *error_resp)
+{
+  uint32_t count = 0;
+  uint32_t i;
+
+  if (count_out)
+    *count_out = 0;
+  if (!d || !req || !ids || !count_out)
+    return -1;
+  if (error_resp)
+    error_resp->opcode = req->opcode;
+  if (req->opcode != IPC_OP_SET && req->opcode != IPC_OP_CLEAR) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "invalid request opcode");
+    return -1;
+  }
+  if (req->flags & ~IPC_FLAG_ALL_OUTPUTS) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "invalid request flags");
+    return -1;
+  }
+  if ((req->flags & IPC_FLAG_ALL_OUTPUTS) && req->output_count > 0) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "cannot combine --all with output names");
+    return -1;
+  }
+
+  if (req->flags & IPC_FLAG_ALL_OUTPUTS) {
+    struct Output *out;
+
+    wl_list_for_each(out, &d->wl.output_vertor.output_list, link) {
+      if (count >= IPC_MAX_OUTPUTS) {
+        daemon_response_error(error_resp, IPC_STATUS_ERROR,
+            "too many outputs");
+        return -1;
+      }
+      ids[count++] = out->global_name;
+    }
+    if (count == 0 && req->opcode == IPC_OP_SET) {
+      daemon_response_error(error_resp, IPC_STATUS_ERROR,
+          "no outputs found");
+      return -1;
+    }
+    *count_out = count;
+    return 0;
+  }
+
+  if (req->opcode == IPC_OP_SET && req->output_count == 0) {
+    struct Output *first;
+
+    if (wl_list_empty(&d->wl.output_vertor.output_list)) {
+      daemon_response_error(error_resp, IPC_STATUS_ERROR,
+          "no outputs found");
+      return -1;
+    }
+    first = wl_container_of(d->wl.output_vertor.output_list.next, first,
+        link);
+    ids[0] = first->global_name;
+    *count_out = 1;
+    return 0;
+  }
+
+  if (req->output_count == 0) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "no target outputs");
+    return -1;
+  }
+  if (req->output_count > IPC_MAX_OUTPUTS) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "too many outputs");
+    return -1;
+  }
+  for (i = 0; i < req->output_count; i++) {
+    const char *name = req->outputs ? req->outputs[i] : NULL;
+    struct Output *out;
+    uint32_t j;
+    int duplicate = 0;
+
+    if (!name) {
+      daemon_response_error(error_resp, IPC_STATUS_INVALID,
+          "invalid output name");
+      return -1;
+    }
+    out = daemon_find_output_by_name(d, name);
+    if (!out) {
+      daemon_response_error(error_resp, IPC_STATUS_NOT_FOUND,
+          "output '%s' not found", name);
+      return -1;
+    }
+    for (j = 0; j < count; j++) {
+      if (ids[j] == out->global_name) {
+        duplicate = 1;
+        break;
+      }
+    }
+    if (duplicate)
+      continue;
+    if (count >= IPC_MAX_OUTPUTS) {
+      daemon_response_error(error_resp, IPC_STATUS_ERROR,
+          "too many outputs");
+      return -1;
+    }
+    ids[count++] = out->global_name;
+  }
+  if (count == 0) {
+    daemon_response_error(error_resp, IPC_STATUS_INVALID,
+        "no target outputs");
+    return -1;
+  }
+  *count_out = count;
+  return 0;
+}
+
+static struct OutputView *daemon_ensure_view(struct Daemon *d,
+    struct Output *output, int *created_out)
+{
+  struct OutputView *view;
+  struct OutputSurface *surface;
+
+  if (created_out)
+    *created_out = 0;
+  if (!d || !output)
+    return NULL;
+  view = daemon_find_view(d, output->global_name);
+  if (view)
+    return view;
+
+  surface = output_surface_create(&d->wl, output);
+  if (!surface)
+    return NULL;
+  view = calloc(1, sizeof(*view));
+  if (!view) {
+    output_surface_destroy(surface);
+    return NULL;
+  }
+  view->output_id = output->global_name;
+  view->surface = surface;
+  wl_list_insert(d->views.prev, &view->link);
+  if (created_out)
+    *created_out = 1;
+  return view;
+}
+
+static void daemon_rollback_created_views(struct Daemon *d,
+    struct PendingSet *pending)
+{
+  uint32_t i;
+
+  if (!d || !pending)
+    return;
+  for (i = 0; i < pending->target_count; i++) {
+    struct OutputView *view;
+
+    if (!pending->targets[i].created_view)
+      continue;
+    view = daemon_find_view(d, pending->targets[i].output_id);
+    if (view)
+      daemon_destroy_view(d, view);
+  }
+}
+
+static void daemon_rollback_transaction(struct Daemon *d,
+    struct PendingSet *pending, int created_core, struct Playback *new_pb,
+    const int *attached_new)
+{
+  uint32_t i;
+
+  if (!d || !pending)
+    return;
+  if (d->core && attached_new) {
+    for (i = 0; i < pending->target_count; i++) {
+      struct OutputView *view;
+
+      if (!attached_new[i])
+        continue;
+      view = daemon_find_view(d, pending->targets[i].output_id);
+      if (view && view->surface)
+        render_core_detach_output(d->core, view->surface);
+    }
+  }
+  daemon_rollback_created_views(d, pending);
+  if (created_core && d->core) {
+    render_core_destroy(d->core);
+    d->core = NULL;
+    d->render_gpu_known = 0;
+    d->render_gpu = GPU_UNKNOWN;
+    d->render_node[0] = '\0';
+  }
+  if (new_pb)
+    playback_destroy(&d->playbacks, new_pb);
+}
+
+static int daemon_build_set_response(struct Daemon *d,
+    struct PendingSet *pending, struct Playback *pb,
+    struct IpcResponse *resp)
+{
+  char msg[64];
+  uint32_t i;
+
+  memset(resp, 0, sizeof(*resp));
+  resp->opcode = IPC_OP_SET;
+  resp->status = IPC_STATUS_OK;
+  snprintf(msg, sizeof(msg), "assigned %u output(s)", pending->target_count);
+  resp->message = strdup(msg);
+  if (!resp->message)
+    return -1;
+  if (pending->target_count > 0) {
+    resp->assigned = calloc(pending->target_count, sizeof(*resp->assigned));
+    if (!resp->assigned) {
+      ipc_response_free(resp);
+      return -1;
+    }
+    for (i = 0; i < pending->target_count; i++) {
+      struct Output *out = daemon_find_output_by_global(d,
+          pending->targets[i].output_id);
+      const char *name = out && out->name ? out->name : "";
+
+      resp->assigned[i].output = strdup(name);
+      if (!resp->assigned[i].output) {
+        ipc_response_free(resp);
+        return -1;
+      }
+      resp->assigned[i].playback_id = pb->id;
+      resp->assigned_count = i + 1;
+    }
+  }
+  return 0;
+}
+
+static void daemon_complete_pending(struct Daemon *d, double now)
+{
+  struct PendingSet *pending;
+  struct IpcResponse success;
+  struct GpuSelection selection;
+  struct PlaybackKey key;
+  struct Playback *pb = NULL;
+  struct Playback *new_pb = NULL;
+  struct OutputView *first_view;
+  enum GpuKind requested_gpu;
+  char errbuf[1024];
+  int created_core = 0;
+  int attached_new[IPC_MAX_OUTPUTS];
+  uint32_t i;
+
+  if (!d || !d->pending)
+    return;
+  pending = d->pending;
+  memset(&success, 0, sizeof(success));
+  memset(attached_new, 0, sizeof(attached_new));
+  errbuf[0] = '\0';
+
+  if (pending->target_count == 0) {
+    snprintf(errbuf, sizeof(errbuf), "no target outputs");
+    goto rollback;
+  }
+  first_view = daemon_find_view(d, pending->targets[0].output_id);
+  if (!first_view || !first_view->surface ||
+      output_surface_is_closed(first_view->surface) ||
+      !output_surface_is_configured(first_view->surface)) {
+    snprintf(errbuf, sizeof(errbuf), "target output is not ready");
+    goto rollback;
+  }
+
+  if (!d->core) {
+    d->core = render_core_create(d->wl.display, first_view->surface);
+    if (!d->core) {
+      snprintf(errbuf, sizeof(errbuf), "failed to create EGL renderer");
+      goto rollback;
+    }
+    created_core = 1;
+    d->render_gpu_known = 0;
+    d->render_gpu = GPU_UNKNOWN;
+    d->render_node[0] = '\0';
+  }
+  if (!d->inventory_scanned) {
+    if (gpu_inventory_scan(&d->inventory) != 0) {
+      snprintf(errbuf, sizeof(errbuf), "failed to scan GPU devices");
+      goto rollback;
+    }
+    d->inventory_scanned = 1;
+  }
+  if (!d->render_gpu_known) {
+    if (render_core_gpu_info(d->core, &d->render_gpu, d->render_node,
+            sizeof(d->render_node)) != 0) {
+      snprintf(errbuf, sizeof(errbuf), "failed to query render GPU");
+      goto rollback;
+    }
+    d->render_gpu_known = 1;
+  }
+
+  for (i = 0; i < pending->target_count; i++) {
+    struct OutputView *view;
+
+    if (created_core && i == 0)
+      continue;
+    if (!created_core && !pending->targets[i].created_view)
+      continue;
+    view = daemon_find_view(d, pending->targets[i].output_id);
+    if (!view || !view->surface) {
+      snprintf(errbuf, sizeof(errbuf), "target output view missing");
+      goto rollback;
+    }
+    if (render_core_attach_output(d->core, view->surface) != 0) {
+      snprintf(errbuf, sizeof(errbuf), "failed to attach output surface");
+      goto rollback;
+    }
+    attached_new[i] = 1;
+  }
+
+  if (gpu_kind_parse(pending->gpu, &requested_gpu) != 0) {
+    snprintf(errbuf, sizeof(errbuf), "invalid GPU selection");
+    goto rollback;
+  }
+  if (gpu_select(requested_gpu, d->render_gpu, d->render_node,
+          &d->inventory, render_core_cuda_interop_available(d->core),
+          &selection) != 0) {
+    snprintf(errbuf, sizeof(errbuf), "requested GPU '%s' is unavailable",
+        pending->gpu ? pending->gpu : "");
+    goto rollback;
+  }
+  if (playback_key_from_path(pending->video_path, &selection, &key) != 0) {
+    snprintf(errbuf, sizeof(errbuf), "failed to stat video '%s'",
+        pending->video_path ? pending->video_path : "");
+    goto rollback;
+  }
+
+  pb = playback_find(&d->playbacks, &key);
+  if (!pb) {
+    struct Video *video;
+    struct VideoFrame first;
+    double aspect;
+    int ret;
+
+    video = video_open(pending->video_path, &selection);
+    if (!video) {
+      snprintf(errbuf, sizeof(errbuf), "failed to open video '%s'",
+          pending->video_path ? pending->video_path : "");
+      goto rollback;
+    }
+    memset(&first, 0, sizeof(first));
+    ret = video_next_frame(video, &first);
+    if (ret != 0) {
+      if (ret == 1)
+        snprintf(errbuf, sizeof(errbuf), "video has no decodable frames");
+      else
+        snprintf(errbuf, sizeof(errbuf), "failed to decode first video frame");
+      video_frame_release(&first);
+      video_close(video);
+      goto rollback;
+    }
+    aspect = video_aspect(video);
+    pb = playback_create(&d->playbacks, &key, pending->video_path, video,
+        aspect);
+    if (!pb) {
+      video_frame_release(&first);
+      video_close(video);
+      snprintf(errbuf, sizeof(errbuf), "out of memory creating playback");
+      goto rollback;
+    }
+    new_pb = pb;
+    playback_set_initial_frame(pb, &first, now);
+    fprintf(stderr, "wallpaper daemon: created playback %u video=%s "
+        "decode=%s backend=%s device=%s transfer=%s\n",
+        pb->id, pb->video_path, gpu_kind_name(pb->key.decode_gpu),
+        decode_backend_name(pb->key.backend), pb->key.device,
+        pb->key.cpu_transfer ? "cpu"
+            : (pb->key.backend == DECODE_VAAPI ? "dmabuf" : "cuda-gl"));
+  }
+
+  if (daemon_build_set_response(d, pending, pb, &success) != 0) {
+    snprintf(errbuf, sizeof(errbuf), "out of memory building response");
+    goto rollback;
+  }
+
+  /* Commit: no fallible preparation remains after this point. */
+  for (i = 0; i < pending->target_count; i++) {
+    uint32_t id = pending->targets[i].output_id;
+    struct Output *out = daemon_find_output_by_global(d, id);
+    struct OutputView *view = daemon_find_view(d, id);
+    struct PlaybackOutput *old_binding = playback_output_find(&d->playbacks,
+        id);
+    struct Playback *old_pb = old_binding ? old_binding->playback : NULL;
+    int attached_here = 0;
+
+    if (!out || !view || !view->surface) {
+      fprintf(stderr, "wallpaper daemon: target output %u disappeared\n", id);
+      continue;
+    }
+    if (old_pb && old_pb != pb) {
+      playback_detach_output(&d->playbacks, id);
+      if (playback_output_count(old_pb) == 0)
+        daemon_destroy_playback(d, old_pb);
+      old_pb = NULL;
+    }
+    if (old_pb != pb) {
+      if (playback_attach_output(&d->playbacks, pb, id, view) != 0) {
+        fprintf(stderr, "wallpaper daemon: failed to attach output %u "
+            "to playback %u\n", id, pb->id);
+        if (pending->targets[i].created_view)
+          daemon_destroy_view(d, view);
+        continue;
+      }
+      attached_here = 1;
+    }
+    view->assigned = 1;
+    output_surface_set_aspect(view->surface, pb->video_aspect);
+    if (attached_here && new_pb == NULL && pb->has_current) {
+      if (daemon_prepare_playback_frame(d, pb) != 0) {
+        fprintf(stderr, "wallpaper daemon: failed to prepare current frame "
+            "for playback %u\n", pb->id);
+        continue;
+      }
+      if (render_core_draw(d->core, view->surface, &pb->current) != 0 ||
+          render_core_present(d->core, view->surface) != 0) {
+        fprintf(stderr, "wallpaper daemon: failed to display current frame "
+            "on output %u\n", id);
+        playback_detach_output(&d->playbacks, id);
+        view->assigned = 0;
+        if (pending->targets[i].created_view)
+          daemon_destroy_view(d, view);
+      }
+    }
+  }
+
+  if (playback_output_count(pb) == 0) {
+    daemon_destroy_playback(d, pb);
+    if (new_pb == pb)
+      new_pb = NULL;
+    pb = NULL;
+  }
+  if (!playback_registry_empty(&d->playbacks))
+    d->had_playback = 1;
+  if (d->server)
+    server_respond(d->server, pending->client_id, &success);
+  ipc_response_free(&success);
+  daemon_free_pending(pending);
+  d->pending = NULL;
+  return;
+
+rollback:
+  daemon_rollback_transaction(d, pending, created_core, new_pb, attached_new);
+  ipc_response_free(&success);
+  daemon_fail_pending(d, errbuf[0] ? errbuf : "set failed");
+}
+
+static void daemon_pending_step(struct Daemon *d, double now)
+{
+  struct PendingSet *pending;
+  uint32_t i;
+  int all_ready = 1;
+
+  if (!d || !d->pending)
+    return;
+  pending = d->pending;
+  if (now >= pending->deadline) {
+    daemon_rollback_created_views(d, pending);
+    daemon_fail_pending(d, "timed out waiting for output configure");
+    return;
+  }
+  for (i = 0; i < pending->target_count; i++) {
+    uint32_t id = pending->targets[i].output_id;
+    struct Output *out = daemon_find_output_by_global(d, id);
+    struct OutputView *view = daemon_find_view(d, id);
+
+    if (!out || !view || !view->surface) {
+      daemon_rollback_created_views(d, pending);
+      daemon_fail_pending(d, "target output was removed");
+      return;
+    }
+    if (output_surface_is_closed(view->surface)) {
+      daemon_rollback_created_views(d, pending);
+      daemon_fail_pending(d, "output surface was closed");
+      return;
+    }
+    if (!output_surface_is_configured(view->surface))
+      all_ready = 0;
+  }
+  if (!all_ready)
+    return;
+  daemon_complete_pending(d, now);
+}
+
+static int daemon_handle_set(struct Daemon *d, uint64_t client_id,
+    const struct IpcRequest *req, struct IpcResponse *response)
+{
+  enum GpuKind requested_gpu;
+  struct stat st;
+  uint32_t ids[IPC_MAX_OUTPUTS];
+  uint32_t count = 0;
+  uint32_t i;
+  struct PendingSet *pending;
+
+  if (!d || !req || !response)
+    return -1;
+  response->opcode = IPC_OP_SET;
+  if (d->pending) {
+    daemon_response_error(response, IPC_STATUS_BUSY,
+        "another wallpaper change is in progress");
+    return 0;
+  }
+  if (!req->gpu || gpu_kind_parse(req->gpu, &requested_gpu) != 0) {
+    daemon_response_error(response, IPC_STATUS_INVALID,
+        "invalid GPU selection");
+    return 0;
+  }
+  if (!req->video_path || !req->video_path[0]) {
+    daemon_response_error(response, IPC_STATUS_INVALID,
+        "video path is required");
+    return 0;
+  }
+  if (stat(req->video_path, &st) != 0) {
+    daemon_response_error(response, IPC_STATUS_ERROR,
+        "failed to open video '%s'", req->video_path);
+    return 0;
+  }
+  if (daemon_resolve_targets(d, req, ids, &count, response) != 0)
+    return 0;
+  if (count == 0) {
+    daemon_response_error(response, IPC_STATUS_ERROR, "no target outputs");
+    return 0;
+  }
+
+  pending = calloc(1, sizeof(*pending));
+  if (!pending) {
+    daemon_response_error(response, IPC_STATUS_ERROR, "out of memory");
+    return 0;
+  }
+  pending->client_id = client_id;
+  pending->flags = req->flags;
+  pending->deadline = now_seconds() + 5.0;
+  pending->target_count = count;
+  pending->gpu = strdup(req->gpu);
+  pending->video_path = strdup(req->video_path);
+  if (!pending->gpu || !pending->video_path) {
+    daemon_free_pending(pending);
+    daemon_response_error(response, IPC_STATUS_ERROR, "out of memory");
+    return 0;
+  }
+
+  for (i = 0; i < count; i++) {
+    struct Output *out;
+    struct OutputView *view;
+    int created = 0;
+
+    pending->targets[i].output_id = ids[i];
+    pending->targets[i].created_view = 0;
+    out = daemon_find_output_by_global(d, ids[i]);
+    if (!out) {
+      daemon_rollback_created_views(d, pending);
+      daemon_free_pending(pending);
+      daemon_response_error(response, IPC_STATUS_NOT_FOUND,
+          "target output not found");
+      return 0;
+    }
+    view = daemon_ensure_view(d, out, &created);
+    if (!view) {
+      daemon_rollback_created_views(d, pending);
+      daemon_free_pending(pending);
+      daemon_response_error(response, IPC_STATUS_ERROR,
+          "failed to create output surface for '%s'",
+          out->name ? out->name : "");
+      return 0;
+    }
+    pending->targets[i].created_view = created;
+    if (output_surface_is_closed(view->surface)) {
+      daemon_rollback_created_views(d, pending);
+      daemon_free_pending(pending);
+      daemon_response_error(response, IPC_STATUS_ERROR,
+          "output surface for '%s' is closed",
+          out->name ? out->name : "");
+      return 0;
+    }
+  }
+  d->pending = pending;
+  return 1;
+}
+
+static int daemon_handle_clear(struct Daemon *d,
+    const struct IpcRequest *req, struct IpcResponse *response)
+{
+  uint32_t ids[IPC_MAX_OUTPUTS];
+  uint32_t count = 0;
+  uint32_t i;
+  char msg[64];
+  char *success_msg;
+
+  if (!d || !req || !response)
+    return -1;
+  response->opcode = IPC_OP_CLEAR;
+  if (d->pending) {
+    daemon_response_error(response, IPC_STATUS_BUSY,
+        "another wallpaper change is in progress");
+    return 0;
+  }
+  if (daemon_resolve_targets(d, req, ids, &count, response) != 0)
+    return 0;
+  snprintf(msg, sizeof(msg), "cleared %u output(s)", count);
+  success_msg = strdup(msg);
+  if (!success_msg) {
+    daemon_response_error(response, IPC_STATUS_ERROR, "out of memory");
+    return 0;
+  }
+  for (i = 0; i < count; i++) {
+    uint32_t id = ids[i];
+    struct OutputView *view = daemon_find_view(d, id);
+    struct Playback *old = playback_detach_output(&d->playbacks, id);
+
+    if (old && playback_output_count(old) == 0)
+      daemon_destroy_playback(d, old);
+    if (view) {
+      view->assigned = 0;
+      daemon_destroy_view(d, view);
+    }
+  }
+  response->status = IPC_STATUS_OK;
+  free(response->message);
+  response->message = success_msg;
+  return 0;
+}
+
 static int daemon_handle_request(void *data, uint64_t client_id,
     const struct IpcRequest *request, struct IpcResponse *response)
 {
   struct Daemon *d = data;
 
-  (void)client_id;
   if (!d || !request || !response)
     return -1;
   response->opcode = request->opcode;
@@ -381,10 +1060,9 @@ static int daemon_handle_request(void *data, uint64_t client_id,
     daemon_fill_list_response(d, response);
     return 0;
   case IPC_OP_SET:
+    return daemon_handle_set(d, client_id, request, response);
   case IPC_OP_CLEAR:
-    response->status = IPC_STATUS_ERROR;
-    response->message = strdup("set/clear handled in next task");
-    return response->message ? 0 : -1;
+    return daemon_handle_clear(d, request, response);
   default:
     response->status = IPC_STATUS_INVALID;
     response->message = strdup("invalid opcode");
@@ -408,6 +1086,14 @@ static int daemon_next_timeout_ms(struct Daemon *d, double now,
       if (!playback->has_current)
         continue;
       deadline = playback->start_time + playback->current.pts;
+      if (!have_deadline || deadline < best) {
+        best = deadline;
+        have_deadline = 1;
+      }
+    }
+    if (d->pending) {
+      double deadline = d->pending->deadline;
+
       if (!have_deadline || deadline < best) {
         best = deadline;
         have_deadline = 1;
@@ -500,6 +1186,10 @@ static void daemon_teardown(struct Daemon *d, int lock_fd)
 
   if (!d)
     return;
+  if (d->pending) {
+    daemon_free_pending(d->pending);
+    d->pending = NULL;
+  }
   wl_list_for_each_safe(playback, playback_tmp, &d->playbacks.playbacks,
       link) {
     if (d->core && playback->frame_prepared) {
@@ -665,11 +1355,14 @@ int daemon_run(int background)
       break;
 
     daemon_cleanup_lost_outputs(&d);
+    daemon_pending_step(&d, now_seconds());
     {
       struct OutputView *view;
 
       wl_list_for_each(view, &d.views, link) {
         if (!d.core || !view->surface)
+          continue;
+        if (!playback_output_find(&d.playbacks, view->output_id))
           continue;
         if (!output_surface_is_configured(view->surface))
           continue;
