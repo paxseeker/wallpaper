@@ -97,3 +97,10 @@ gpu_test = executable(
   include_directories: include_directories('./include'),
 )
 test('gpu', gpu_test)
+
+ipc_test = executable(
+  'test_ipc',
+  ['tests/test_ipc.c', 'src/ipc.c'],
+  include_directories: include_directories('./include'),
+)
+test('ipc', ipc_test)
