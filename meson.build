@@ -6,7 +6,10 @@ sources = files('src/main.c',
   'src/wayland.c',
   'src/output.c',
   'src/video.c',
+  'src/gpu.c',
+  'src/yuv.c',
   'src/renderer.c',
+  'src/cuda_gl.c',
   'src/cover.c',
   'src/wallpaper.c')
 
@@ -47,10 +50,13 @@ dep_wayland = dependency('wayland-client')
 dep_avformat = dependency('libavformat')
 dep_avcodec = dependency('libavcodec')
 dep_avutil = dependency('libavutil')
+dep_swscale = dependency('libswscale')
 dep_egl = dependency('egl')
 dep_glesv2 = dependency('glesv2')
 dep_wayland_egl = dependency('wayland-egl')
 dep_libdrm = dependency('libdrm')
+cc = meson.get_compiler('c')
+dep_m = cc.find_library('m', required: false)
 
 executable(
   'wallpaper',
@@ -58,7 +64,7 @@ executable(
   proto_hdr,
   include_directories: include_directories('./include'),
   dependencies: [dep_wayland, dep_avformat, dep_avcodec, dep_avutil,
-    dep_egl, dep_glesv2, dep_wayland_egl, dep_libdrm],
+    dep_swscale, dep_egl, dep_glesv2, dep_wayland_egl, dep_libdrm],
   install: true,
 )
 
@@ -76,3 +82,18 @@ output_test = executable(
   dependencies: [dep_wayland],
 )
 test('output', output_test)
+
+yuv_test = executable(
+  'test_yuv',
+  ['tests/test_yuv.c', 'src/yuv.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_m],
+)
+test('yuv', yuv_test)
+
+gpu_test = executable(
+  'test_gpu',
+  ['tests/test_gpu.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('gpu', gpu_test)
