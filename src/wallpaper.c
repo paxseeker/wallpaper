@@ -1,9 +1,8 @@
 #include "wallpaper.h"
 #include "gpu.h"
-#include "renderer.h"
+#include "output_surface.h"
+#include "render_core.h"
 #include "video.h"
-
-#include "wlr-layer-shell-unstable-v1-client.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -16,18 +15,10 @@
 struct Wallpaper {
   struct Wayland *wl;
   struct Video *video;
-  struct Renderer *renderer;
-  struct wl_surface *surface;
-  struct zwlr_layer_surface_v1 *layer_surface;
+  struct RenderCore *core;
+  struct OutputSurface *surface;
 
   uint32_t target_global;
-  int scale;
-  int width;
-  int height;
-  int pixel_width;
-  int pixel_height;
-  int configured;
-  int closed;
 
   double start_time;
   double prev_pts;
@@ -67,86 +58,18 @@ static struct Output *find_output_by_global(struct Wayland *wl,
   return NULL;
 }
 
-static void layer_surface_configure(void *data,
-    struct zwlr_layer_surface_v1 *layer_surface,
-    uint32_t serial, uint32_t width, uint32_t height)
-{
-  struct Wallpaper *wp = data;
-  struct Output *out;
-  int scale;
-  int logical_width;
-  int logical_height;
-
-  zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
-
-  out = find_output_by_global(wp->wl, wp->target_global);
-  if (!out) {
-    wp->closed = 1;
-    return;
-  }
-
-  scale = out->scale > 0 ? out->scale : 1;
-  logical_width = width > 0
-      ? (int)width
-      : (out->width > 0 ? out->width / scale : 1);
-  logical_height = height > 0
-      ? (int)height
-      : (out->height > 0 ? out->height / scale : 1);
-
-  if (logical_width < 1)
-    logical_width = 1;
-  if (logical_height < 1)
-    logical_height = 1;
-
-  wp->scale = scale;
-  wp->width = logical_width;
-  wp->height = logical_height;
-  wp->pixel_width = logical_width * scale;
-  wp->pixel_height = logical_height * scale;
-
-  wl_surface_set_buffer_scale(wp->surface, scale);
-
-  if (wp->renderer) {
-    if (renderer_resize(wp->renderer, wp->pixel_width, wp->pixel_height) != 0) {
-      fprintf(stderr, "wallpaper: failed to resize renderer\n");
-      wp->closed = 1;
-      return;
-    }
-  }
-
-  wp->configured = 1;
-}
-
-static void layer_surface_closed(void *data,
-    struct zwlr_layer_surface_v1 *layer_surface)
-{
-  struct Wallpaper *wp = data;
-
-  wp->closed = 1;
-  (void)layer_surface;
-}
-
-static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
-  .configure = layer_surface_configure,
-  .closed = layer_surface_closed,
-};
-
 static void wallpaper_teardown(struct Wallpaper *wp)
 {
   if (wp->has_current) {
     video_frame_release(&wp->current);
     wp->has_current = 0;
   }
-  if (wp->renderer) {
-    renderer_destroy(wp->renderer);
-    wp->renderer = NULL;
-  }
-  if (wp->layer_surface) {
-    zwlr_layer_surface_v1_destroy(wp->layer_surface);
-    wp->layer_surface = NULL;
+  if (wp->core) {
+    render_core_destroy(wp->core);
+    wp->core = NULL;
   }
   if (wp->surface) {
-    wl_surface_destroy(wp->surface);
+    output_surface_destroy(wp->surface);
     wp->surface = NULL;
   }
   if (wp->video) {
@@ -215,7 +138,6 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
   memset(&wp, 0, sizeof(wp));
   wp.wl = wl;
   wp.target_global = output->global_name;
-  wp.scale = output->scale > 0 ? output->scale : 1;
   wp.frame_duration = 1.0 / 30.0;
 
   stop_requested = 0;
@@ -225,34 +147,14 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     return -1;
   }
 
-  wp.surface = wl_compositor_create_surface(wl->compositor);
+  wp.surface = output_surface_create(wl, output);
   if (!wp.surface) {
-    fprintf(stderr, "wallpaper: failed to create wl_surface\n");
+    fprintf(stderr, "wallpaper: failed to create output surface\n");
     goto out;
   }
 
-  wp.layer_surface = zwlr_layer_shell_v1_get_layer_surface(wl->layer_shell,
-      wp.surface, output->output, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
-      "wallpaper");
-  if (!wp.layer_surface) {
-    fprintf(stderr, "wallpaper: failed to create layer surface\n");
-    goto out;
-  }
-
-  zwlr_layer_surface_v1_add_listener(wp.layer_surface,
-      &layer_surface_listener, &wp);
-  zwlr_layer_surface_v1_set_size(wp.layer_surface, 0, 0);
-  zwlr_layer_surface_v1_set_anchor(wp.layer_surface,
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-  zwlr_layer_surface_v1_set_exclusive_zone(wp.layer_surface, -1);
-  zwlr_layer_surface_v1_set_keyboard_interactivity(wp.layer_surface,
-      ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-  wl_surface_commit(wp.surface);
-
-  while (!wp.configured && !wp.closed && !stop_requested) {
+  while (!output_surface_is_configured(wp.surface) &&
+      !output_surface_is_closed(wp.surface) && !stop_requested) {
     if (wl_display_dispatch(wl->display) < 0) {
       fprintf(stderr, "wallpaper: failed waiting for configure: %s\n",
           strerror(errno));
@@ -260,8 +162,8 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     }
   }
 
-  if (!wp.configured) {
-    if (wp.closed || stop_requested) {
+  if (!output_surface_is_configured(wp.surface)) {
+    if (output_surface_is_closed(wp.surface) || stop_requested) {
       rc = 0;
       goto out;
     }
@@ -269,19 +171,18 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     goto out;
   }
 
-  wp.renderer = renderer_create(wl->display, wp.surface,
-      wp.pixel_width, wp.pixel_height, 1.0);
-  if (!wp.renderer) {
+  wp.core = render_core_create(wl->display, wp.surface);
+  if (!wp.core) {
     fprintf(stderr, "wallpaper: failed to create EGL renderer\n");
     goto out;
   }
 
-  if (renderer_gpu_info(wp.renderer, &render_gpu, render_node,
+  if (render_core_gpu_info(wp.core, &render_gpu, render_node,
           sizeof(render_node)) != 0) {
     fprintf(stderr, "wallpaper: failed to query render GPU\n");
     goto out;
   }
-  cuda_interop = renderer_cuda_interop_available(wp.renderer);
+  cuda_interop = render_core_cuda_interop_available(wp.core);
   if (gpu_inventory_scan(&inventory) != 0) {
     fprintf(stderr, "wallpaper: failed to scan GPU devices\n");
     goto out;
@@ -313,10 +214,7 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
     fprintf(stderr, "wallpaper: failed to open video '%s'\n", video_path);
     goto out;
   }
-  if (renderer_set_aspect(wp.renderer, video_aspect(wp.video)) != 0) {
-    fprintf(stderr, "wallpaper: failed to set video aspect\n");
-    goto out;
-  }
+  output_surface_set_aspect(wp.surface, video_aspect(wp.video));
 
   first_status = video_next_frame(wp.video, &wp.current);
   if (first_status != 0) {
@@ -331,7 +229,7 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
   wp.prev_pts = wp.current.pts;
   wp.has_prev_pts = 1;
 
-  while (!wp.closed && !stop_requested) {
+  while (!output_surface_is_closed(wp.surface) && !stop_requested) {
     double now;
     double deadline;
     int wait_ms;
@@ -342,16 +240,25 @@ int wallpaper_run(struct Wayland *wl, struct Output *output,
       fprintf(stderr, "wallpaper: target output was removed\n");
       break;
     }
+    if (render_core_resize_output(wp.core, wp.surface,
+        output_surface_pixel_width(wp.surface),
+        output_surface_pixel_height(wp.surface)) != 0) {
+      fprintf(stderr, "wallpaper: failed to resize renderer\n");
+      goto out;
+    }
 
     now = now_seconds();
     deadline = wp.start_time + wp.current.pts;
 
     if (now >= deadline) {
-      if (renderer_draw(wp.renderer, &wp.current) != 0 ||
-          renderer_present(wp.renderer) != 0) {
+      if (render_core_prepare_frame(wp.core, &wp.current) != 0 ||
+          render_core_draw(wp.core, wp.surface, &wp.current) != 0 ||
+          render_core_present(wp.core, wp.surface) != 0) {
         fprintf(stderr, "wallpaper: failed to render video frame\n");
+        render_core_clear_frame(wp.core);
         goto out;
       }
+      render_core_clear_frame(wp.core);
 
       {
         double presented_pts = wp.current.pts;
