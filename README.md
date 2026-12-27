@@ -23,6 +23,8 @@ import. A thin CLI client controls the daemon over a local Unix socket.
   selections.
 - Atomic `set` and `clear` commands that leave existing assignments untouched on
   failure.
+- Readable XDG config file that saves assignments on successful `set`/`clear`
+  and is restored automatically when the daemon starts.
 - Automatic daemon start on `set`; the daemon exits after the last wallpaper is
   cleared or its output disappears.
 - Aspect-preserving cover scaling per output, so the video fills each display
@@ -31,7 +33,7 @@ import. A thin CLI client controls the daemon over a local Unix socket.
   resize handling.
 - Clean shutdown on `SIGINT`/`SIGTERM`.
 - Does not use `wl_shm` or copy decoded frames through a CPU buffer.
-- Out of scope: audio, pause/seek, static images, persistence across restarts,
+- Out of scope: audio, pause/seek, static images, config hot reload,
   content-based file deduplication, and cross-`EGLDisplay` texture sharing.
 
 ## Requirements
@@ -151,6 +153,52 @@ matching `shared=...` count.
 Run the compositor's output-listing tool to find output names, for example
 `wlr-randr`, `swaymsg -t get_outputs`, or `niri msg outputs`.
 
+### Configuration
+
+Assignments are saved in a readable XDG config file:
+
+- `$XDG_CONFIG_HOME/wallpaper/config` when `XDG_CONFIG_HOME` is set
+- otherwise `$HOME/.config/wallpaper/config`
+
+The `wallpaper` directory is created with mode `0700` and the config file with
+mode `0600`. If the file does not exist, it is treated as an empty
+configuration.
+
+Example:
+
+```ini
+# wallpaper assignments
+[DP-1]
+video=/home/user/Videos/wallpaper.mp4
+gpu=auto
+
+[eDP-1]
+video=/home/user/Videos/another.mp4
+gpu=intel
+```
+
+Each `[output]` section records one output assignment. `video` is required;
+`gpu` is optional and defaults to `auto`. Blank lines and `#` comment lines are
+ignored. Values may contain spaces and `=` characters; keys and values are
+split at the first `=`. If an output appears in multiple sections, the last
+entry wins. Malformed entries or invalid GPU values are skipped with a warning.
+The `gpu` field stores the raw preference (`auto`, `intel`, `amd`, `nvidia`, or
+`software`), which is resolved again when restored.
+
+After a successful `set`, the daemon updates the target outputs in the config
+file. After a successful `clear`, it removes the cleared output entries;
+`clear --all` empties the config. Failed commands leave the config unchanged.
+Entries for outputs that disappear temporarily remain in the config. If saving
+the config fails, the daemon logs a warning but keeps the active assignment.
+
+When the daemon starts, it restores the config entries sequentially. An entry
+whose video file or output is unavailable, or that fails to decode, is logged
+and skipped without affecting other entries; it stays in the file for the next
+start. Entries with the same video and GPU preference share one playback. The
+config is loaded only at daemon startup: manual edits take effect on the next
+start, with no hot reload. A `set` request that starts a daemon while restore
+is in progress is processed after restoration completes.
+
 ### Daemon Lifecycle and Runtime Files
 
 `wallpaper set` connects to the current user's daemon and, if none is running
@@ -158,7 +206,7 @@ for this Wayland display, automatically spawns `wallpaper daemon --background`.
 The client retries the connection for up to 5 seconds while the daemon starts.
 `clear` and `list` never spawn a daemon: if none is running, `list` prints
 `no active wallpapers` and `clear` exits successfully without changing
-anything.
+anything, including the config file.
 
 The daemon exits automatically after the last playback is cleared or removed
 and no client request or transaction is still in flight. A new `set` starts a
@@ -212,6 +260,7 @@ src/daemon.c        Event loop, shared playbacks, set/clear transactions
 src/ipc.c           IPC message codec and validation
 src/server.c        Non-blocking Unix socket IPC server
 src/runtime.c       Runtime paths, permissions, and single-instance lock
+src/config.c        Persistent XDG config parsing, updates, and atomic save
 src/playback.c      Playback registry, keys, and frame clock scheduling
 src/wayland.c       Wayland registry, output tracking, layer-shell setup
 src/output.c        Output list management
@@ -243,6 +292,11 @@ flake.nix           Nix package and development shell
 - **Cannot connect to Wayland**: run the program inside a Wayland session with
   `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` set. The daemon must run in the same
   session and environment as the compositor.
+- **Assignments are not restored or config warnings appear**: inspect
+  `$XDG_CONFIG_HOME/wallpaper/config` (default `~/.config/wallpaper/config`)
+  and the daemon log. Malformed entries, missing video files, and missing
+  outputs are skipped with warnings and remain in the config for the next
+  daemon start.
 - **`set` cannot reach the daemon or times out**: inspect
   `$XDG_RUNTIME_DIR/wallpaper/daemon-<hash>.log`. Make sure no stale process is
   holding the socket, or run `wallpaper daemon` in the foreground in the same
