@@ -8,6 +8,7 @@ sources = files('src/main.c',
   'src/daemon.c',
   'src/server.c',
   'src/runtime.c',
+  'src/config.c',
   'src/ipc.c',
   'src/playback.c',
   'src/wayland.c',
@@ -134,6 +135,13 @@ runtime_test = executable(
   dependencies: [dep_wayland],
 )
 test('runtime', runtime_test)
+
+config_test = executable(
+  'test_config',
+  ['tests/test_config.c', 'src/config.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('config', config_test)
 
 server_test = executable(
   'test_server',

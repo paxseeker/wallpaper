@@ -19,13 +19,15 @@ FFmpeg/VA-API 或 CUDA 解码视频，使用 EGL 和 OpenGL ES 在
   渲染目标。
 - 不同视频文件或不同解析解码选择使用相互独立的播放。
 - 原子化的 `set` 和 `clear` 命令，失败时不会破坏已有分配。
+- 可读的 XDG 配置文件：成功的 `set`/`clear` 会自动保存分配，守护进程启动时
+  自动恢复。
 - `set` 会自动启动守护进程；最后一个壁纸被清除或其输出消失后守护进程自动退出。
 - 每个输出独立进行保持宽高比的 cover 缩放，即使分辨率和宽高比不同，视频也能
   铺满屏幕且不变形。
 - 支持无缝循环播放、基于时间戳的帧调度、HiDPI 缩放和运行时尺寸调整。
 - 响应 `SIGINT`/`SIGTERM` 并正常退出。
 - 不使用 `wl_shm`，也不通过 CPU 缓冲区拷贝解码帧。
-- 不在范围内：音频、暂停/跳转、静态图片、重启后持久化、基于内容的文件去重，
+- 不在范围内：音频、暂停/跳转、静态图片、配置热重载、基于内容的文件去重，
   以及跨 `EGLDisplay` 的纹理共享。
 
 ## 依赖
@@ -139,12 +141,52 @@ eDP-1: none
 可以使用合成器自带的输出列表工具查询输出名称，例如 `wlr-randr`、
 `swaymsg -t get_outputs` 或 `niri msg outputs`。
 
+### 配置文件
+
+分配会保存在可读的 XDG 配置文件中：
+
+- 设置了 `XDG_CONFIG_HOME` 时使用 `$XDG_CONFIG_HOME/wallpaper/config`
+- 否则使用 `$HOME/.config/wallpaper/config`
+
+`wallpaper` 目录以权限 `0700` 创建，配置文件以权限 `0600` 写入。文件不存在
+时视为空配置。
+
+示例：
+
+```ini
+# wallpaper assignments
+[DP-1]
+video=/home/user/Videos/wallpaper.mp4
+gpu=auto
+
+[eDP-1]
+video=/home/user/Videos/another.mp4
+gpu=intel
+```
+
+每个 `[output]` 段记录一个输出分配。`video` 必填；`gpu` 可选，默认为 `auto`。
+空行和 `#` 注释行会被忽略。值中可以包含空格和 `=`；键和值按第一个 `=` 分割。
+同一个输出出现多个段时以最后一个为准。格式错误的条目或无效 GPU 值会被跳过并
+输出警告。`gpu` 保存的是原始偏好（`auto`、`intel`、`amd`、`nvidia` 或
+`software`），恢复时会重新解析。
+
+成功执行 `set` 后，守护进程更新目标输出对应的配置；成功执行 `clear` 后删除被
+清除输出的配置项；`clear --all` 清空配置文件。失败的命令不会修改配置。临时消失
+的输出的配置会保留。配置写入失败时，守护进程记录警告，但保持当前已生效的分配。
+
+守护进程启动时会按顺序恢复配置条目。如果某条的视频文件或输出不存在，或者解码
+失败，会记录日志并跳过该条，不影响其他条目，同时保留在配置文件中供下次启动
+重试。相同视频和 GPU 偏好的条目会共享同一个播放。配置文件只在守护进程启动时
+加载：手动修改会在下次启动生效，不支持热重载。启动恢复期间收到并触发守护进程
+启动的 `set` 请求会在恢复完成后处理。
+
 ### 守护进程生命周期与运行时文件
 
 `wallpaper set` 会连接当前用户的守护进程；如果当前 Wayland 显示没有对应的
 守护进程，则会自动启动 `wallpaper daemon --background`。客户端在守护进程启动
 期间最多重试连接 5 秒。`clear` 和 `list` 绝不会启动守护进程：没有守护进程时，
-`list` 输出 `no active wallpapers`，`clear` 直接成功退出且不做任何修改。
+`list` 输出 `no active wallpapers`，`clear` 直接成功退出且不做任何修改（包括
+配置文件）。
 
 当最后一个播放被清除或移除，且没有正在处理中的客户端请求或事务时，守护进程
 会自动退出。之后的 `set` 会重新启动守护进程。
@@ -191,6 +233,7 @@ src/daemon.c        事件循环、共享播放以及 set/clear 事务
 src/ipc.c           IPC 消息编解码与校验
 src/server.c        非阻塞 Unix 套接字 IPC 服务端
 src/runtime.c       运行时路径、权限与单实例锁
+src/config.c        持久化 XDG 配置解析、更新与原子保存
 src/playback.c      播放注册表、键与帧时钟调度
 src/wayland.c       Wayland registry、输出跟踪与 layer-shell 初始化
 src/output.c        输出列表管理
@@ -220,6 +263,10 @@ flake.nix           Nix 打包与开发环境
   提供输出名称，此时请省略 `[output...]`（或使用 `--all`）。
 - **无法连接 Wayland**：请在设置了 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 的
   Wayland 会话中运行。守护进程必须与合成器位于同一会话和环境中。
+- **分配未恢复或出现配置警告**：检查
+  `$XDG_CONFIG_HOME/wallpaper/config`（默认 `~/.config/wallpaper/config`）以及
+  守护进程日志。格式错误的条目、缺失的视频或输出会被跳过并输出警告，同时保留
+  在配置中等待下次守护进程启动重试。
 - **`set` 无法连接守护进程或超时**：查看
   `$XDG_RUNTIME_DIR/wallpaper/daemon-<hash>.log`。确认没有残留进程占用套接字，
   或者在同一个 Wayland 会话中前台运行 `wallpaper daemon` 以直接查看启动错误。
