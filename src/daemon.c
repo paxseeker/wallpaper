@@ -1233,7 +1233,7 @@ int daemon_run(int background)
   int lock_fd = -1;
   int rc = 1;
 
-  (void)prctl(PR_SET_NAME, "wallpaperd", 0, 0, 0);
+  (void)prctl(PR_SET_NAME, "wallpaper", 0, 0, 0);
   stop_requested = 0;
   memset(&d, 0, sizeof(d));
   wl_list_init(&d.views);

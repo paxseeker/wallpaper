@@ -104,7 +104,7 @@ static int spawn_daemon(void)
   if (pid < 0)
     return -1;
   if (pid == 0) {
-    execl(exe_path, "wallpaperd", "daemon", "--background",
+    execl(exe_path, "wallpaper", "daemon", "--background",
         (char *)NULL);
     fprintf(stderr, "wallpaper: failed to start daemon: %s\n",
         strerror(errno));
