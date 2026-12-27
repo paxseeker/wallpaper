@@ -104,3 +104,11 @@ ipc_test = executable(
   include_directories: include_directories('./include'),
 )
 test('ipc', ipc_test)
+
+playback_test = executable(
+  'test_playback',
+  ['tests/test_playback.c', 'src/playback.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_wayland],
+)
+test('playback', playback_test)
