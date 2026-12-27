@@ -63,18 +63,23 @@ meson compile -C build
 meson test -C build
 ```
 
-The executable is produced at `build/wallpaper`.
+To invoke `wallpaper` directly, install it with `meson install -C build` or add
+the build directory to `PATH`.
 
 ### Nix
 
 The repository includes a Nix flake:
 
 ```bash
-nix build
-./result/bin/wallpaper set /path/to/video.mp4
-
-# Or run directly
+# Run the packaged binary without installing
 nix run . -- set /path/to/video.mp4
+```
+
+To install it into your user profile:
+
+```bash
+nix profile install .
+wallpaper set /path/to/video.mp4
 ```
 
 For a development shell:
@@ -104,32 +109,44 @@ The last form is the legacy shortcut for `set <video> [output...]`.
 - `--gpu auto|intel|amd|nvidia|software`: choose the decode/render GPU
   preference. The same resolved selection is required for two outputs to share
   a playback.
+- Options must come before `<video>`. Use `--` before a video path that starts
+  with `-`.
 
 Examples:
 
 ```bash
 # Show the video on the first output (starts the daemon if needed)
-./build/wallpaper set ~/Videos/wallpaper.mp4
+wallpaper set ~/Videos/wallpaper.mp4
 
 # Show the same video on two outputs with one shared decoder
-./build/wallpaper set ~/Videos/wallpaper.mp4 DP-1 HDMI-A-1
+wallpaper set ~/Videos/wallpaper.mp4 DP-1 HDMI-A-1
 
 # Show it on every current output
-./build/wallpaper set --all ~/Videos/wallpaper.mp4
+wallpaper set --all ~/Videos/wallpaper.mp4
 
 # Prefer a specific GPU
-./build/wallpaper set --gpu nvidia ~/Videos/wallpaper.mp4 DP-1
+wallpaper set --gpu nvidia ~/Videos/wallpaper.mp4 DP-1
 
 # Inspect assignments and shared playback membership
-./build/wallpaper list
+wallpaper list
 
 # Remove the wallpaper from one output, or from all outputs
-./build/wallpaper clear DP-1
-./build/wallpaper clear --all
+wallpaper clear DP-1
+wallpaper clear --all
 
 # Legacy invocation
-./build/wallpaper ~/Videos/wallpaper.mp4 DP-1
+wallpaper ~/Videos/wallpaper.mp4 DP-1
 ```
+
+Example `list` output:
+
+```text
+DP-1: /home/user/Videos/wallpaper.mp4 playback=1 shared=2 decode=intel backend=vaapi device=/dev/dri/renderD128 transfer=dmabuf
+eDP-1: none
+```
+
+Outputs attached to the same playback show the same `playback=...` ID and a
+matching `shared=...` count.
 
 Run the compositor's output-listing tool to find output names, for example
 `wlr-randr`, `swaymsg -t get_outputs`, or `niri msg outputs`.
@@ -150,12 +167,18 @@ fresh daemon.
 Runtime files live in `$XDG_RUNTIME_DIR/wallpaper` (mode `0700`), keyed by a
 hash of `WAYLAND_DISPLAY`:
 
-- `daemon-<hash>.sock`: IPC socket (mode `0600`, peer UID checked)
+- `daemon-<hash>.sock`: IPC socket (mode `0600`, peer UID checked; removed on
+  clean daemon exit)
 - `daemon-<hash>.log`: daemon diagnostics when started in the background
 - `daemon-<hash>.lock`: single-instance lock
 
-`wallpaper daemon` runs in the foreground and logs to stderr; add
-`--background` to redirect stdio to the log file and detach from the terminal.
+The log and lock files may remain after the daemon exits and are reused on the
+next start.
+
+`wallpaper daemon` runs in the foreground and logs to stderr. With
+`--background`, it forks, calls `setsid()`, redirects standard input to
+`/dev/null` and standard output/error to the log file, and returns control to
+the terminal.
 
 ## How It Works
 
@@ -215,7 +238,7 @@ flake.nix           Nix package and development shell
 - **Decode or VA-API errors**: verify VA-API support with `vainfo` and make sure
   the installed FFmpeg build includes the required hardware decoder and driver.
 - **`output ... not found`**: check the output name with your compositor's
-  output tool. Some compositors do not expose output names; omit `[output-name]`
+  output tool. Some compositors do not expose output names; omit `[output...]`
   (or use `--all`) in that case.
 - **Cannot connect to Wayland**: run the program inside a Wayland session with
   `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` set. The daemon must run in the same

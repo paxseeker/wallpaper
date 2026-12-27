@@ -54,18 +54,23 @@ meson compile -C build
 meson test -C build
 ```
 
-生成的可执行文件位于 `build/wallpaper`。
+如需直接运行 `wallpaper`，可执行 `meson install -C build` 安装，或将构建目录
+加入 `PATH`。
 
 ### Nix
 
 仓库包含 Nix flake：
 
 ```bash
-nix build
-./result/bin/wallpaper set /path/to/video.mp4
-
-# 或者直接运行
+# 不安装，直接运行 Nix 打包的二进制
 nix run . -- set /path/to/video.mp4
+```
+
+安装到用户 profile：
+
+```bash
+nix profile install .
+wallpaper set /path/to/video.mp4
 ```
 
 进入开发环境：
@@ -93,32 +98,43 @@ wallpaper [--gpu auto|intel|amd|nvidia|software] <video> [output...]
   `--all`。
 - `--gpu auto|intel|amd|nvidia|software`：选择解码/渲染 GPU 的偏好。多个输出只有
   在解析出的选择相同时才能共享播放。
+- 选项必须放在 `<video>` 之前。如果视频路径以 `-` 开头，请先加 `--`。
 
 示例：
 
 ```bash
 # 在第一个输出上显示视频（守护进程未运行时自动启动）
-./build/wallpaper set ~/Videos/wallpaper.mp4
+wallpaper set ~/Videos/wallpaper.mp4
 
 # 在两个输出上显示同一视频，共享一个解码器
-./build/wallpaper set ~/Videos/wallpaper.mp4 DP-1 HDMI-A-1
+wallpaper set ~/Videos/wallpaper.mp4 DP-1 HDMI-A-1
 
 # 在当前所有输出上显示
-./build/wallpaper set --all ~/Videos/wallpaper.mp4
+wallpaper set --all ~/Videos/wallpaper.mp4
 
 # 指定 GPU 偏好
-./build/wallpaper set --gpu nvidia ~/Videos/wallpaper.mp4 DP-1
+wallpaper set --gpu nvidia ~/Videos/wallpaper.mp4 DP-1
 
 # 查看分配情况以及共享播放成员
-./build/wallpaper list
+wallpaper list
 
 # 从单个输出或所有输出清除壁纸
-./build/wallpaper clear DP-1
-./build/wallpaper clear --all
+wallpaper clear DP-1
+wallpaper clear --all
 
 # 旧版调用方式
-./build/wallpaper ~/Videos/wallpaper.mp4 DP-1
+wallpaper ~/Videos/wallpaper.mp4 DP-1
 ```
+
+`list` 输出示例：
+
+```text
+DP-1: /home/user/Videos/wallpaper.mp4 playback=1 shared=2 decode=intel backend=vaapi device=/dev/dri/renderD128 transfer=dmabuf
+eDP-1: none
+```
+
+加入同一个播放的输出会显示相同的 `playback=...` ID 和对应的 `shared=...`
+计数。
 
 可以使用合成器自带的输出列表工具查询输出名称，例如 `wlr-randr`、
 `swaymsg -t get_outputs` 或 `niri msg outputs`。
@@ -136,12 +152,16 @@ wallpaper [--gpu auto|intel|amd|nvidia|software] <video> [output...]
 运行时文件位于 `$XDG_RUNTIME_DIR/wallpaper`（权限 `0700`），文件名由
 `WAYLAND_DISPLAY` 的哈希值生成：
 
-- `daemon-<hash>.sock`：IPC 套接字（权限 `0600`，并校验对端 UID）
+- `daemon-<hash>.sock`：IPC 套接字（权限 `0600`，并校验对端 UID；守护进程正常
+  退出时删除）
 - `daemon-<hash>.log`：后台启动时的守护进程诊断日志
 - `daemon-<hash>.lock`：单实例锁
 
-`wallpaper daemon` 在前台运行并将日志输出到 stderr；加上 `--background` 会将
-标准输入输出重定向到日志文件并脱离终端。
+守护进程退出后日志和锁文件可能保留，下次启动会继续复用。
+
+`wallpaper daemon` 在前台运行并将日志输出到 stderr。加上 `--background` 后会
+fork、调用 `setsid()`，将标准输入重定向到 `/dev/null`，并将标准输出和标准错误
+重定向到日志文件，然后立即返回终端。
 
 ## 工作原理
 
@@ -197,7 +217,7 @@ flake.nix           Nix 打包与开发环境
 - **解码或 VA-API 错误**：使用 `vainfo` 检查 VA-API 支持，并确认安装的 FFmpeg
   包含所需的硬件解码器和驱动支持。
 - **`output ... not found`**：使用合成器的输出工具检查输出名称。部分合成器不
-  提供输出名称，此时请省略 `[output-name]`（或使用 `--all`）。
+  提供输出名称，此时请省略 `[output...]`（或使用 `--all`）。
 - **无法连接 Wayland**：请在设置了 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 的
   Wayland 会话中运行。守护进程必须与合成器位于同一会话和环境中。
 - **`set` 无法连接守护进程或超时**：查看
