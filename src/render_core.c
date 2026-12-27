@@ -625,6 +625,19 @@ int render_core_attach_output(struct RenderCore *core,
   return attach_core_output(core, surface) ? 0 : -1;
 }
 
+int render_core_is_last_output(struct RenderCore *core,
+    struct OutputSurface *surface)
+{
+  struct CoreOutput *co;
+
+  if (!core || !surface)
+    return 0;
+  co = find_output(core, surface);
+  if (!co)
+    return 0;
+  return co->link.next == &core->outputs && co->link.prev == &core->outputs;
+}
+
 int render_core_resize_output(struct RenderCore *core,
     struct OutputSurface *surface, int width, int height)
 {

@@ -15,6 +15,8 @@ struct RenderCore *render_core_create(struct wl_display *display,
 void render_core_destroy(struct RenderCore *core);
 int render_core_attach_output(struct RenderCore *core,
     struct OutputSurface *surface);
+int render_core_is_last_output(struct RenderCore *core,
+    struct OutputSurface *surface);
 int render_core_resize_output(struct RenderCore *core,
     struct OutputSurface *surface, int width, int height);
 void render_core_detach_output(struct RenderCore *core,

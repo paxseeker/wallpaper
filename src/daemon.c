@@ -125,12 +125,26 @@ static struct OutputView *daemon_find_view(struct Daemon *d, uint32_t id)
   return NULL;
 }
 
+static void daemon_reset_render_core_state(struct Daemon *d)
+{
+  d->render_gpu_known = 0;
+  d->render_gpu = GPU_UNKNOWN;
+  d->render_node[0] = '\0';
+}
+
 static void daemon_destroy_view(struct Daemon *d, struct OutputView *view)
 {
   if (!d || !view)
     return;
-  if (d->core && view->surface)
-    render_core_detach_output(d->core, view->surface);
+  if (d->core && view->surface) {
+    if (render_core_is_last_output(d->core, view->surface)) {
+      render_core_destroy(d->core);
+      d->core = NULL;
+      daemon_reset_render_core_state(d);
+    } else {
+      render_core_detach_output(d->core, view->surface);
+    }
+  }
   if (view->surface)
     output_surface_destroy(view->surface);
   wl_list_remove(&view->link);
@@ -592,7 +606,11 @@ static void daemon_rollback_transaction(struct Daemon *d,
 
   if (!d || !pending)
     return;
-  if (d->core && attached_new) {
+  if (created_core && d->core) {
+    render_core_destroy(d->core);
+    d->core = NULL;
+    daemon_reset_render_core_state(d);
+  } else if (d->core && attached_new) {
     for (i = 0; i < pending->target_count; i++) {
       struct OutputView *view;
 
@@ -604,13 +622,6 @@ static void daemon_rollback_transaction(struct Daemon *d,
     }
   }
   daemon_rollback_created_views(d, pending);
-  if (created_core && d->core) {
-    render_core_destroy(d->core);
-    d->core = NULL;
-    d->render_gpu_known = 0;
-    d->render_gpu = GPU_UNKNOWN;
-    d->render_node[0] = '\0';
-  }
   if (new_pb)
     playback_destroy(&d->playbacks, new_pb);
 }
@@ -693,9 +704,7 @@ static void daemon_complete_pending(struct Daemon *d, double now)
       goto rollback;
     }
     created_core = 1;
-    d->render_gpu_known = 0;
-    d->render_gpu = GPU_UNKNOWN;
-    d->render_node[0] = '\0';
+    daemon_reset_render_core_state(d);
   }
   if (!d->inventory_scanned) {
     if (gpu_inventory_scan(&d->inventory) != 0) {
@@ -1199,14 +1208,8 @@ static void daemon_teardown(struct Daemon *d, int lock_fd)
     playback_destroy(&d->playbacks, playback);
   }
   playback_registry_destroy(&d->playbacks);
-  wl_list_for_each_safe(view, view_tmp, &d->views, link) {
-    if (d->core && view->surface)
-      render_core_detach_output(d->core, view->surface);
-    if (view->surface)
-      output_surface_destroy(view->surface);
-    wl_list_remove(&view->link);
-    free(view);
-  }
+  wl_list_for_each_safe(view, view_tmp, &d->views, link)
+    daemon_destroy_view(d, view);
   if (d->core) {
     render_core_destroy(d->core);
     d->core = NULL;
