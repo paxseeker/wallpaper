@@ -112,3 +112,10 @@ playback_test = executable(
   dependencies: [dep_wayland],
 )
 test('playback', playback_test)
+
+cli_test = executable(
+  'test_cli',
+  ['tests/test_cli.c', 'src/cli.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('cli', cli_test)
