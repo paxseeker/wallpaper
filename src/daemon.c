@@ -1,5 +1,6 @@
 #include "daemon.h"
 
+#include "config.h"
 #include "gpu.h"
 #include "ipc.h"
 #include "output.h"
@@ -38,6 +39,12 @@ struct PendingSet {
   double deadline;
   struct PendingTarget targets[IPC_MAX_OUTPUTS];
   uint32_t target_count;
+  int internal;
+};
+
+struct DeferredRequest {
+  uint64_t client_id;
+  struct IpcRequest request;
 };
 
 struct OutputView {
@@ -61,7 +68,35 @@ struct Daemon {
   int stop;
   int had_playback;
   struct PendingSet *pending;
+  struct Config config;
+  size_t restore_index;
+  size_t restore_total;
+  int restoring;
+  struct DeferredRequest *deferred;
 };
+
+static int daemon_restore_active(struct Daemon *d)
+{
+  return d && d->restoring;
+}
+
+static void daemon_restore_advance(struct Daemon *d)
+{
+  if (!d)
+    return;
+  d->restore_index++;
+  if (d->restore_index >= d->restore_total)
+    d->restoring = 0;
+}
+
+static void daemon_free_deferred(struct Daemon *d)
+{
+  if (!d || !d->deferred)
+    return;
+  ipc_request_free(&d->deferred->request);
+  free(d->deferred);
+  d->deferred = NULL;
+}
 
 static volatile sig_atomic_t stop_requested = 0;
 
@@ -425,6 +460,22 @@ static void daemon_fail_pending(struct Daemon *d, const char *message)
   if (!d || !d->pending)
     return;
   pending = d->pending;
+  if (pending->internal) {
+    struct Output *out = pending->target_count > 0
+        ? daemon_find_output_by_global(d, pending->targets[0].output_id)
+        : NULL;
+    uint32_t id = pending->target_count > 0
+        ? pending->targets[0].output_id : 0;
+
+    fprintf(stderr, "wallpaper daemon: failed to restore '%s' on output "
+        "'%s' (%u): %s\n", pending->video_path ? pending->video_path : "",
+        out && out->name ? out->name : "?", id,
+        message ? message : "set failed");
+    daemon_restore_advance(d);
+    daemon_free_pending(pending);
+    d->pending = NULL;
+    return;
+  }
   memset(&resp, 0, sizeof(resp));
   resp.opcode = IPC_OP_SET;
   daemon_response_error(&resp, IPC_STATUS_ERROR, "%s",
@@ -664,6 +715,55 @@ static int daemon_build_set_response(struct Daemon *d,
   return 0;
 }
 
+static void daemon_record_config_set(struct Daemon *d,
+    struct PendingSet *pending, enum GpuKind requested_gpu)
+{
+  uint32_t i;
+  int updated = 0;
+
+  if (!d || !pending)
+    return;
+  for (i = 0; i < pending->target_count; i++) {
+    uint32_t id = pending->targets[i].output_id;
+    struct Output *out = daemon_find_output_by_global(d, id);
+
+    if (!out || !out->name)
+      continue;
+    if (!playback_output_find(&d->playbacks, id))
+      continue;
+    if (config_set_entry(&d->config, out->name, pending->video_path,
+            requested_gpu) != 0) {
+      fprintf(stderr, "wallpaper daemon: failed to update config for "
+          "output '%s'\n", out->name);
+      continue;
+    }
+    updated = 1;
+  }
+  if (updated && config_save(&d->config) != 0)
+    fprintf(stderr, "wallpaper daemon: failed to save config\n");
+}
+
+static void daemon_record_config_clear(struct Daemon *d,
+    const struct IpcRequest *req, const uint32_t *ids, uint32_t count)
+{
+  uint32_t i;
+
+  if (!d || !req || !ids)
+    return;
+  if (req->flags & IPC_FLAG_ALL_OUTPUTS) {
+    config_remove_all(&d->config);
+  } else {
+    for (i = 0; i < count; i++) {
+      struct Output *out = daemon_find_output_by_global(d, ids[i]);
+
+      if (out && out->name)
+        config_remove_output(&d->config, out->name);
+    }
+  }
+  if (config_save(&d->config) != 0)
+    fprintf(stderr, "wallpaper daemon: failed to save config\n");
+}
+
 static void daemon_complete_pending(struct Daemon *d, double now)
 {
   struct PendingSet *pending;
@@ -865,8 +965,28 @@ static void daemon_complete_pending(struct Daemon *d, double now)
   }
   if (!playback_registry_empty(&d->playbacks))
     d->had_playback = 1;
-  if (d->server)
-    server_respond(d->server, pending->client_id, &success);
+  if (pending->internal) {
+    struct Output *out = pending->target_count > 0
+        ? daemon_find_output_by_global(d, pending->targets[0].output_id)
+        : NULL;
+    uint32_t id = pending->target_count > 0
+        ? pending->targets[0].output_id : 0;
+
+    if (pb && playback_output_find(&d->playbacks, id)) {
+      fprintf(stderr, "wallpaper daemon: restored output '%s' video=%s\n",
+          out && out->name ? out->name : "?", pending->video_path);
+    } else {
+      fprintf(stderr, "wallpaper daemon: failed to restore '%s' on output "
+          "'%s' (%u): target output unavailable\n",
+          pending->video_path ? pending->video_path : "",
+          out && out->name ? out->name : "?", id);
+    }
+    daemon_restore_advance(d);
+  } else {
+    daemon_record_config_set(d, pending, requested_gpu);
+    if (d->server)
+      server_respond(d->server, pending->client_id, &success);
+  }
   ipc_response_free(&success);
   daemon_free_pending(pending);
   d->pending = NULL;
@@ -915,8 +1035,8 @@ static void daemon_pending_step(struct Daemon *d, double now)
   daemon_complete_pending(d, now);
 }
 
-static int daemon_handle_set(struct Daemon *d, uint64_t client_id,
-    const struct IpcRequest *req, struct IpcResponse *response)
+static int daemon_start_set(struct Daemon *d, uint64_t client_id,
+    const struct IpcRequest *req, struct IpcResponse *response, int internal)
 {
   enum GpuKind requested_gpu;
   struct stat st;
@@ -964,6 +1084,7 @@ static int daemon_handle_set(struct Daemon *d, uint64_t client_id,
   pending->flags = req->flags;
   pending->deadline = now_seconds() + 5.0;
   pending->target_count = count;
+  pending->internal = internal;
   pending->gpu = strdup(req->gpu);
   pending->video_path = strdup(req->video_path);
   if (!pending->gpu || !pending->video_path) {
@@ -1010,6 +1131,42 @@ static int daemon_handle_set(struct Daemon *d, uint64_t client_id,
   return 1;
 }
 
+static int daemon_handle_set(struct Daemon *d, uint64_t client_id,
+    const struct IpcRequest *req, struct IpcResponse *response)
+{
+  return daemon_start_set(d, client_id, req, response, 0);
+}
+
+static void daemon_restore_step(struct Daemon *d)
+{
+  while (d && !d->pending && daemon_restore_active(d)) {
+    struct ConfigEntry *entry = &d->config.entries[d->restore_index];
+    struct IpcRequest req;
+    struct IpcResponse resp;
+    int rc;
+
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = IPC_OP_SET;
+    req.gpu = (char *)gpu_kind_name(entry->gpu);
+    req.video_path = entry->video_path;
+    req.outputs = &entry->output;
+    req.output_count = 1;
+
+    rc = daemon_start_set(d, 0, &req, &resp, 1);
+    if (rc == 1) {
+      ipc_response_free(&resp);
+      return;
+    }
+    fprintf(stderr, "wallpaper daemon: failed to restore '%s' on output "
+        "'%s': %s\n", entry->video_path ? entry->video_path : "",
+        entry->output ? entry->output : "",
+        resp.message && resp.message[0] ? resp.message : "set failed");
+    ipc_response_free(&resp);
+    daemon_restore_advance(d);
+  }
+}
+
 static int daemon_handle_clear(struct Daemon *d,
     const struct IpcRequest *req, struct IpcResponse *response)
 {
@@ -1047,17 +1204,16 @@ static int daemon_handle_clear(struct Daemon *d,
       daemon_destroy_view(d, view);
     }
   }
+  daemon_record_config_clear(d, req, ids, count);
   response->status = IPC_STATUS_OK;
   free(response->message);
   response->message = success_msg;
   return 0;
 }
 
-static int daemon_handle_request(void *data, uint64_t client_id,
+static int daemon_dispatch_request(struct Daemon *d, uint64_t client_id,
     const struct IpcRequest *request, struct IpcResponse *response)
 {
-  struct Daemon *d = data;
-
   if (!d || !request || !response)
     return -1;
   response->opcode = request->opcode;
@@ -1078,6 +1234,90 @@ static int daemon_handle_request(void *data, uint64_t client_id,
     response->message = strdup("invalid opcode");
     return response->message ? 0 : -1;
   }
+}
+
+static int daemon_copy_request(const struct IpcRequest *src,
+    struct IpcRequest *dst)
+{
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int rc;
+
+  if (!src || !dst)
+    return -1;
+  if (ipc_encode_request(src, &buf, &len) != 0)
+    return -1;
+  memset(dst, 0, sizeof(*dst));
+  rc = ipc_decode_request(buf, len, dst);
+  free(buf);
+  return rc == 0 ? 0 : -1;
+}
+
+static int daemon_handle_request(void *data, uint64_t client_id,
+    const struct IpcRequest *request, struct IpcResponse *response)
+{
+  struct Daemon *d = data;
+
+  if (!d || !request || !response)
+    return -1;
+  if ((request->opcode == IPC_OP_SET ||
+      request->opcode == IPC_OP_CLEAR) &&
+      (daemon_restore_active(d) || d->deferred != NULL)) {
+    struct DeferredRequest *deferred;
+
+    if (d->deferred != NULL ||
+        (d->pending != NULL && !d->pending->internal)) {
+      response->opcode = request->opcode;
+      daemon_response_error(response, IPC_STATUS_BUSY,
+          "another wallpaper change is in progress");
+      return 0;
+    }
+    deferred = calloc(1, sizeof(*deferred));
+    if (!deferred ||
+        daemon_copy_request(request, &deferred->request) != 0) {
+      free(deferred);
+      response->opcode = request->opcode;
+      daemon_response_error(response, IPC_STATUS_ERROR, "out of memory");
+      return 0;
+    }
+    deferred->client_id = client_id;
+    d->deferred = deferred;
+    return 1;
+  }
+  return daemon_dispatch_request(d, client_id, request, response);
+}
+
+static void daemon_deferred_step(struct Daemon *d)
+{
+  struct DeferredRequest *deferred;
+  struct IpcResponse response;
+  int rc;
+
+  if (!d || !d->deferred || d->pending || daemon_restore_active(d))
+    return;
+  deferred = d->deferred;
+  d->deferred = NULL;
+  memset(&response, 0, sizeof(response));
+  response.opcode = deferred->request.opcode;
+  rc = daemon_dispatch_request(d, deferred->client_id, &deferred->request,
+      &response);
+  if (rc == 0) {
+    if (d->server)
+      server_respond(d->server, deferred->client_id, &response);
+    ipc_response_free(&response);
+  } else if (rc < 0) {
+    if (d->server) {
+      free(response.message);
+      response.message = strdup("request failed");
+      response.status = IPC_STATUS_ERROR;
+      server_respond(d->server, deferred->client_id, &response);
+    }
+    ipc_response_free(&response);
+  } else {
+    ipc_response_free(&response);
+  }
+  ipc_request_free(&deferred->request);
+  free(deferred);
 }
 
 static int daemon_next_timeout_ms(struct Daemon *d, double now,
@@ -1209,6 +1449,8 @@ static void daemon_teardown(struct Daemon *d, int lock_fd)
     daemon_free_pending(d->pending);
     d->pending = NULL;
   }
+  daemon_free_deferred(d);
+  config_free(&d->config);
   wl_list_for_each_safe(playback, playback_tmp, &d->playbacks.playbacks,
       link) {
     if (d->core && playback->frame_prepared) {
@@ -1287,6 +1529,15 @@ int daemon_run(int background)
     fprintf(stderr, "wallpaper daemon: failed to initialize Wayland\n");
     goto out;
   }
+  if (config_load(&d.config) != 0) {
+    fprintf(stderr, "wallpaper daemon: failed to load config\n");
+    memset(&d.config, 0, sizeof(d.config));
+  } else if (d.config.count > 0) {
+    d.restore_total = d.config.count;
+    d.restoring = 1;
+    fprintf(stderr, "wallpaper daemon: loaded %zu config assignment(s)\n",
+        d.config.count);
+  }
 
   d.server = server_create(socket_path, daemon_handle_request, &d);
   if (!d.server) {
@@ -1306,9 +1557,13 @@ int daemon_run(int background)
     int poll_ret;
 
     if (d.had_playback && playback_registry_empty(&d.playbacks) &&
-        d.pending == NULL && server_client_count(d.server) == 0)
+        d.pending == NULL && d.deferred == NULL &&
+        !daemon_restore_active(&d) &&
+        server_client_count(d.server) == 0)
       break;
 
+    daemon_restore_step(&d);
+    daemon_deferred_step(&d);
     if (daemon_flush_wayland(&d) != 0) {
       d.stop = 1;
       break;
