@@ -90,12 +90,21 @@ static int connect_daemon(const char *socket_path)
 
 static int spawn_daemon(void)
 {
-  pid_t pid = fork();
+  char exe_path[4096];
+  ssize_t n;
+  pid_t pid;
 
+  n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+  if (n > 0 && (size_t)n < sizeof(exe_path))
+    exe_path[n] = '\0';
+  else
+    snprintf(exe_path, sizeof(exe_path), "/proc/self/exe");
+
+  pid = fork();
   if (pid < 0)
     return -1;
   if (pid == 0) {
-    execl("/proc/self/exe", "wallpaper", "daemon", "--background",
+    execl(exe_path, "wallpaperd", "daemon", "--background",
         (char *)NULL);
     fprintf(stderr, "wallpaper: failed to start daemon: %s\n",
         strerror(errno));
