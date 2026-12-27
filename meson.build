@@ -3,6 +3,13 @@ project('wallpaper', 'c')
 fs = import('fs')
 
 sources = files('src/main.c',
+  'src/client.c',
+  'src/cli.c',
+  'src/daemon.c',
+  'src/server.c',
+  'src/runtime.c',
+  'src/ipc.c',
+  'src/playback.c',
   'src/wayland.c',
   'src/output.c',
   'src/video.c',
@@ -11,13 +18,7 @@ sources = files('src/main.c',
   'src/render_core.c',
   'src/output_surface.c',
   'src/cuda_gl.c',
-  'src/cover.c',
-  'src/daemon.c',
-  'src/ipc.c',
-  'src/playback.c',
-  'src/runtime.c',
-  'src/server.c',
-  'src/wallpaper.c')
+  'src/cover.c')
 
 wayland_scanner = find_program('wayland-scanner')
 
