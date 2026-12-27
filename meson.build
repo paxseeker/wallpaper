@@ -135,6 +135,13 @@ runtime_test = executable(
 )
 test('runtime', runtime_test)
 
+config_test = executable(
+  'test_config',
+  ['tests/test_config.c', 'src/config.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('config', config_test)
+
 server_test = executable(
   'test_server',
   ['tests/test_server.c', 'src/server.c', 'src/ipc.c'],
