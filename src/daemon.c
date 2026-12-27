@@ -1132,7 +1132,16 @@ static int daemon_redirect_background(const char *log_path)
 {
   int log_fd;
   int null_fd;
+  pid_t pid;
 
+  pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "wallpaper daemon: fork failed: %s\n",
+        strerror(errno));
+    return -1;
+  }
+  if (pid > 0)
+    return 1;
   if (setsid() < 0) {
     fprintf(stderr, "wallpaper daemon: setsid failed: %s\n",
         strerror(errno));
@@ -1247,8 +1256,14 @@ int daemon_run(int background)
     fprintf(stderr, "wallpaper daemon: failed to determine runtime paths\n");
     return 1;
   }
-  if (background && daemon_redirect_background(log_path) != 0)
-    return 1;
+  if (background) {
+    int redirected = daemon_redirect_background(log_path);
+
+    if (redirected < 0)
+      return 1;
+    if (redirected > 0)
+      return 0;
+  }
 
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = handle_signal;
