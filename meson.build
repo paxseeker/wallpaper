@@ -119,3 +119,18 @@ cli_test = executable(
   include_directories: include_directories('./include'),
 )
 test('cli', cli_test)
+
+runtime_test = executable(
+  'test_runtime',
+  ['tests/test_runtime.c', 'src/runtime.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_wayland],
+)
+test('runtime', runtime_test)
+
+server_test = executable(
+  'test_server',
+  ['tests/test_server.c', 'src/server.c', 'src/ipc.c'],
+  include_directories: include_directories('./include'),
+)
+test('server', server_test)
