@@ -12,6 +12,11 @@ sources = files('src/main.c',
   'src/output_surface.c',
   'src/cuda_gl.c',
   'src/cover.c',
+  'src/daemon.c',
+  'src/ipc.c',
+  'src/playback.c',
+  'src/runtime.c',
+  'src/server.c',
   'src/wallpaper.c')
 
 wayland_scanner = find_program('wayland-scanner')
