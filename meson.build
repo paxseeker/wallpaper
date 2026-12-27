@@ -3,15 +3,22 @@ project('wallpaper', 'c')
 fs = import('fs')
 
 sources = files('src/main.c',
+  'src/client.c',
+  'src/cli.c',
+  'src/daemon.c',
+  'src/server.c',
+  'src/runtime.c',
+  'src/ipc.c',
+  'src/playback.c',
   'src/wayland.c',
   'src/output.c',
   'src/video.c',
   'src/gpu.c',
   'src/yuv.c',
-  'src/renderer.c',
+  'src/render_core.c',
+  'src/output_surface.c',
   'src/cuda_gl.c',
-  'src/cover.c',
-  'src/wallpaper.c')
+  'src/cover.c')
 
 wayland_scanner = find_program('wayland-scanner')
 
@@ -97,3 +104,40 @@ gpu_test = executable(
   include_directories: include_directories('./include'),
 )
 test('gpu', gpu_test)
+
+ipc_test = executable(
+  'test_ipc',
+  ['tests/test_ipc.c', 'src/ipc.c'],
+  include_directories: include_directories('./include'),
+)
+test('ipc', ipc_test)
+
+playback_test = executable(
+  'test_playback',
+  ['tests/test_playback.c', 'src/playback.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_wayland],
+)
+test('playback', playback_test)
+
+cli_test = executable(
+  'test_cli',
+  ['tests/test_cli.c', 'src/cli.c', 'src/gpu.c'],
+  include_directories: include_directories('./include'),
+)
+test('cli', cli_test)
+
+runtime_test = executable(
+  'test_runtime',
+  ['tests/test_runtime.c', 'src/runtime.c'],
+  include_directories: include_directories('./include'),
+  dependencies: [dep_wayland],
+)
+test('runtime', runtime_test)
+
+server_test = executable(
+  'test_server',
+  ['tests/test_server.c', 'src/server.c', 'src/ipc.c'],
+  include_directories: include_directories('./include'),
+)
+test('server', server_test)
