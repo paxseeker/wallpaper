@@ -764,7 +764,7 @@ static void daemon_record_config_clear(struct Daemon *d,
     fprintf(stderr, "wallpaper daemon: failed to save config\n");
 }
 
-static void daemon_complete_pending(struct Daemon *d, double now)
+static void daemon_complete_pending(struct Daemon *d)
 {
   struct PendingSet *pending;
   struct IpcResponse success;
@@ -893,7 +893,8 @@ static void daemon_complete_pending(struct Daemon *d, double now)
       goto rollback;
     }
     new_pb = pb;
-    playback_set_initial_frame(pb, &first, now);
+    /* Do not charge video open/decode time to the playback clock. */
+    playback_set_initial_frame(pb, &first, now_seconds());
     fprintf(stderr, "wallpaper daemon: created playback %u video=%s "
         "decode=%s backend=%s device=%s transfer=%s\n",
         pb->id, pb->video_path, gpu_kind_name(pb->key.decode_gpu),
@@ -1032,7 +1033,7 @@ static void daemon_pending_step(struct Daemon *d, double now)
   }
   if (!all_ready)
     return;
-  daemon_complete_pending(d, now);
+  daemon_complete_pending(d);
 }
 
 static int daemon_start_set(struct Daemon *d, uint64_t client_id,
